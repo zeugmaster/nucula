@@ -6,11 +6,16 @@
 
 namespace cashu {
 
-// Serialize model to cJSON object. Caller owns the returned pointer
-// and must free it with cJSON_Delete(). Response-only types (quotes,
-// signatures, tokens) have no encode side: the wallet only ever parses
-// them, and V3/JSON token encoding is legacy-out (V4/CBOR is the live
-// encode path in cashu_cbor).
+bool json_unique_members(const cJSON* value);
+
+// Serialize a model. Caller owns the result and frees it with cJSON_Delete.
+cJSON* to_json(const BlindSignature& v);
+cJSON* to_json(const KeysetInfo& v);
+cJSON* to_json(const SwapResponse& v);
+cJSON* to_json(const MintQuote& v);
+cJSON* to_json(const MintResponse& v);
+cJSON* to_json(const MeltQuote& v);
+cJSON* to_json(const Token& v);
 cJSON* to_json(const DLEQ& v);
 cJSON* to_json(const BlindedMessage& v);
 cJSON* to_json(const Proof& v);
@@ -37,8 +42,13 @@ bool from_json(const cJSON* j, Token& out);
 template<typename T>
 cJSON* to_json_array(const std::vector<T>& items) {
     cJSON* arr = cJSON_CreateArray();
-    for (const auto& item : items)
-        cJSON_AddItemToArray(arr, to_json(item));
+    if (!arr) return nullptr;
+    for (const auto& item : items) {
+        cJSON* value=to_json(item);
+        if (!value||!cJSON_AddItemToArray(arr,value)) {
+            cJSON_Delete(value);cJSON_Delete(arr);return nullptr;
+        }
+    }
     return arr;
 }
 
@@ -62,18 +72,18 @@ std::string serialize(const T& v) {
     cJSON* j = to_json(v);
     if (!j) return "";
     char* str = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
     std::string result(str ? str : "");
     if (str) cJSON_free(str);
-    cJSON_Delete(j);
     return result;
 }
 
 // Convenience: deserialize from JSON string
 template<typename T>
 bool deserialize(const char* json_str, T& out) {
-    cJSON* j = cJSON_Parse(json_str);
+    cJSON* j = cJSON_ParseWithOpts(json_str,nullptr,true);
     if (!j) return false;
-    bool ok = from_json(j, out);
+    bool ok = json_unique_members(j) && from_json(j, out);
     cJSON_Delete(j);
     return ok;
 }
@@ -89,13 +99,15 @@ bool from_json_mint_info(const cJSON* j, MintInfo& out);
 // PR#382 accounting responses, melt without fee_reserve).
 bool cashu_json_run_tests();
 
-// Blob serialization for NVS persistence
-std::string proofs_to_json(const std::vector<Proof>& proofs);
+// Serialize persisted proofs; caller frees with cJSON_free. Null means allocation failure.
+char* proofs_to_json(const std::vector<const Proof*>& proofs);
+// Parse persisted NVS blobs.
 bool proofs_from_json(const char* json_str, std::vector<Proof>& out);
 bool keysets_from_json(const char* json_str, std::vector<Keyset>& out);
 
 // V3 token parsing: "cashuA..." string -> Token (receive-only; the wallet
 // never emits V3 tokens)
+std::string serialize_token_v3(const Token& token);
 bool deserialize_token_v3(const char* token_str, Token& out);
 
 // Decode either token format by its prefix (cashuB -> V4, cashuA -> V3).

@@ -43,6 +43,7 @@ jobs:
       - name: Test console and packager
         run: |
           python scripts/test-console.py . "$IDF_PATH"
+          python scripts/test-display.py .
           python scripts/test-package-release.py
       - name: Build and package
         env:
@@ -55,6 +56,14 @@ jobs:
           python scripts/package-release.py build --commit "$SOURCE_COMMIT"
           cd "dist/$VERSION"
           sha256sum --check SHA256SUMS
+      - name: Test wallet and crypto with sanitizers
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends clang libclang-rt-18-dev libssl-dev libcjson-dev
+          python tools/run_wallet_host.py --prefix /usr --output /tmp/nucula-wallet-tests
+          python tools/run_crypto_host.py --prefix /usr --only nutroot --output /tmp/nucula-nutroot-tests
+          python tools/run_crypto_host.py --prefix /usr --only legacy --output /tmp/nucula-legacy-tests
+          python tools/run_crypto_host.py --prefix /usr --only bls --workspace-only --output /tmp/nucula-bls-tests
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nucula-firmware

@@ -1,6 +1,9 @@
 #include "wallet.hpp"
+#include "nutroot_prepare.h"
+#include <limits>
 #include "wallet_internal.hpp"
 #include "crypto.h"
+#include "cashu_suite.h"
 #include "hex.h"
 #include "unit.hpp"
 
@@ -197,26 +200,30 @@ static void counter_key(char* buf, size_t sz, const std::string& keyset_id)
     snprintf(buf, sz, "c_%.13s", keyset_id.c_str());
 }
 
-uint32_t Wallet::load_counter(const std::string& keyset_id)
+bool Wallet::load_counter(const std::string& keyset_id, uint64_t& counter)
 {
-    Nvs nvs(NVS_READONLY);
-    if (!nvs.ok())
-        return 0;
-    char key[16];
-    counter_key(key, sizeof(key), keyset_id);
-    uint32_t val = 0;
-    nvs_get_u32(nvs.get(), key, &val);
-    return val;
+    counter=0;
+    nvs_handle_t handle;
+    esp_err_t err=nvs_open(NVS_NS,NVS_READONLY,&handle);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(err!=ESP_OK)return false;
+    char key[16];counter_key(key,sizeof(key),keyset_id);
+    err=nvs_get_u64(handle,key,&counter);
+    if(err==ESP_ERR_NVS_TYPE_MISMATCH) {
+        uint32_t old=0;err=nvs_get_u32(handle,key,&old);counter=old;
+    }
+    nvs_close(handle);
+    return err==ESP_OK||err==ESP_ERR_NVS_NOT_FOUND;
 }
 
-bool Wallet::save_counter(const std::string& keyset_id, uint32_t counter)
+bool Wallet::save_counter(const std::string& keyset_id, uint64_t counter)
 {
-    Nvs nvs(NVS_READWRITE);
-    if (!nvs.ok())
-        return false;
-    char key[16];
-    counter_key(key, sizeof(key), keyset_id);
-    return nvs_set_u32(nvs.get(), key, counter) == ESP_OK && nvs.commit();
+    nvs_handle_t handle;
+    if(nvs_open(NVS_NS,NVS_READWRITE,&handle)!=ESP_OK)return false;
+    char key[16];counter_key(key,sizeof(key),keyset_id);
+    esp_err_t err=nvs_set_u64(handle,key,counter);
+    if(err==ESP_OK)err=nvs_commit(handle);
+    nvs_close(handle);return err==ESP_OK;
 }
 
 // -------------------------------------------------------------------------
@@ -252,6 +259,37 @@ bool Wallet::set_default_unit(const std::string& unit)
     s_default_unit = unit;
     s_default_unit_loaded = true;
     return true;
+}
+
+// Quote counters use the full mint identity, separately from proof counters.
+bool Wallet::generate_quote_key(const std::string& identity, unsigned char key[32])
+{
+    unsigned char scope[33], hash[32], record[41] = {};
+    secp256k1_pubkey point;
+    if (!s_seed_loaded || !hex_to_bytes(identity.c_str(), scope, 33) ||
+        !secp256k1_ec_pubkey_parse(ctx_, &point, scope, 33) ||
+        !cashu_sha256(scope, sizeof(scope), hash)) return false;
+    char hex[65], name[16];
+    bytes_to_hex(hash, sizeof(hash), hex);
+    snprintf(name, sizeof(name), "qc_%.12s", hex);
+    Nvs nvs(NVS_READWRITE);
+    if (!nvs.ok()) return false;
+    size_t size = sizeof(record);
+    esp_err_t err = nvs_get_blob(nvs.get(), name, record, &size);
+    if (err != ESP_ERR_NVS_NOT_FOUND &&
+        (err != ESP_OK || size != sizeof(record) || memcmp(record, scope, 33))) return false;
+    uint64_t counter = 0;
+    if (err == ESP_OK)
+        for (size_t i = 33; i < sizeof(record); ++i) counter = (counter << 8) | record[i];
+    if (counter == UINT64_MAX) return false;
+    memcpy(record, scope, 33);
+    for (unsigned i = 0; i < 8; ++i) record[33+i] = (counter+1) >> (56-8*i);
+    if (nvs_set_blob(nvs.get(), name, record, sizeof(record)) != ESP_OK || !nvs.commit()) return false;
+    nutroot_kdf_t kdf;
+    if (!nutroot_kdf_init(&kdf, s_seed, sizeof(s_seed), scope, sizeof(scope))) return false;
+    bool ok = nutroot_kdf_derive(&kdf, counter, 4, 0, key);
+    nutroot_kdf_clear(&kdf);
+    return ok;
 }
 
 } // namespace cashu

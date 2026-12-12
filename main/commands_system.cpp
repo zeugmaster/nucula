@@ -7,6 +7,10 @@
 #include "cashu_json.hpp"
 #include "crypto.h"
 #include "crypto_test.h"
+#include "crypto_bls_test.h"
+#include "nutroot_test.h"
+#include "nutroot.h"
+#include "nutroot_current_test.h"
 #include "selftest.hpp"
 #include "nfc.hpp"
 #include "keypad.h"
@@ -128,9 +132,43 @@ usage:
 
 static void cmd_bench(const char *arg)
 {
-    (void)arg;
-    console_print("benchmarking crypto primitives...\r\n");
-    crypto_run_benchmark(wallet_store_ctx());
+    wallet_store_guard guard;
+    if (arg && strncmp(arg, "legacy ", 7) == 0) {
+        cashu_crypto_configure((unsigned)atoi(arg+7));
+        crypto_run_benchmark(wallet_store_ctx());
+    } else if (arg && strncmp(arg, "contend ", 8) == 0) {
+        crypto_bls_run_contention((unsigned)atoi(arg+8));
+    } else if (arg && strncmp(arg, "scale ", 6) == 0) {
+        unsigned flags,capacity,count,distinct,repetitions;
+        if(sscanf(arg+6,"%u %u %u %u %u",&flags,&capacity,&count,&distinct,&repetitions)==5)
+            crypto_bls_run_scaling(flags,capacity,count,distinct,repetitions);
+        else console_print("usage: bench scale <flags> <capacity> <n> <distinct> <repetitions>\r\n");
+    } else if (arg && strncmp(arg, "verify ", 7) == 0) {
+        unsigned flags, capacity;
+        if (sscanf(arg + 7, "%u %u", &flags, &capacity) == 2)
+            crypto_bls_run_verifier_benchmark(flags, capacity);
+        else
+            console_print("usage: bench verify <flags> <capacity>\r\n");
+    } else if (arg && strncmp(arg, "mpi", 3) == 0) {
+        crypto_bls_run_mpi_benchmark(arg[3] == ' ' ? atoi(arg + 4) : -1);
+    } else if (arg && strcmp(arg, "bls fast") == 0) {
+        crypto_bls_run_fast_benchmark();
+    } else if (arg && strncmp(arg, "bls", 3) == 0) {
+        console_print("benchmarking BLS12-381 primitives (slow on the portable path)...\r\n");
+        crypto_bls_run_benchmark();
+    } else if (arg && strncmp(arg, "nutroot", 7) == 0) {
+        const char *opt = strstr(arg, "opt=");
+        if (opt) nutroot_set_optimizations((unsigned)atoi(opt + 4));
+        bool full = strstr(arg, "full") != nullptr;
+        console_print(full
+            ? "benchmarking nutroot witness verification (full sweeps, minutes)...\r\n"
+            : "benchmarking nutroot witness verification...\r\n");
+        if (strstr(arg, "current")) nutroot_current_benchmark(wallet_store_ctx());
+        else nutroot_run_benchmark(wallet_store_ctx(), strstr(arg,"large")?3:strstr(arg, "quick") ? 2 : (full ? 1 : 0));
+    } else {
+        console_print("benchmarking crypto primitives...\r\n");
+        crypto_run_benchmark(wallet_store_ctx());
+    }
     console_print("done (results logged at info level)\r\n");
 }
 
@@ -139,6 +177,8 @@ static void cmd_selftest(const char *arg)
     (void)arg;
     console_print("running self-tests (details logged at info level)...\r\n");
     bool ok = crypto_run_tests(wallet_store_ctx()) != 0;
+    if (!crypto_bls_run_tests() || !nutroot_current_run_tests(wallet_store_ctx()) ||
+        !nutroot_run_tests(wallet_store_ctx())) ok = false;
     if (!cashu::keyset_run_tests())
         ok = false;
     if (!cashu::unit_run_tests())

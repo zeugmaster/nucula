@@ -36,7 +36,7 @@ class PackageTest(unittest.TestCase):
         image[200:208] = b'@NUCULA '
         for name in ['bootloader.bin', 'nucula.bin']:
             (self.build / name).write_bytes(image)
-        table = b''.join(struct.pack('<HBBII16sI', 0x50aa, kind, sub, offset, size, label, 0) for kind, sub, offset, size, label in [(1,2,0x9000,0x26000,b'nvs'), (1,1,0x2f000,0x1000,b'phy_init'), (0,0,0x30000,0x1d0000,b'factory')])
+        table = b''.join(struct.pack('<HBBII16sI', 0x50aa, kind, sub, offset, size, label, 0) for kind, sub, offset, size, label in [(1,2,0x9000,0x26000,b'nvs'), (1,1,0x2f000,0x1000,b'phy_init'), (0,0,0x30000,0x1d0000,b'factory_v2')])
         (self.build / 'partition-table.bin').write_bytes(table)
     def write_args(self):
         (self.build / 'flasher_args.json').write_text(json.dumps(self.args))
@@ -46,7 +46,8 @@ class PackageTest(unittest.TestCase):
         self.package()
         dest = self.root / 'dist/0.1.0-rc.1'
         manifest = json.loads((dest / 'manifest.json').read_text())
-        self.assertEqual(manifest['storage_schema'], 'nucula-nvs-v1')
+        self.assertEqual(manifest['storage_schema'], 'nucula-nvs-v2')
+        self.assertEqual(manifest['hardware'], ['rev-b'])
         self.assertEqual([p['offset'] for p in manifest['parts']], [0, 0x8000, 0x30000])
         with tarfile.open(dest / 'source.tar.gz') as archive:
             self.assertNotIn('nucula/main/wifi_config.h', archive.getnames())
@@ -61,6 +62,11 @@ class PackageTest(unittest.TestCase):
             self.package()
     def test_unknown_layout_refused(self):
         (self.build / 'partition-table.bin').write_bytes(bytes(3072))
+        with self.assertRaisesRegex(ValueError, 'Partition table'):
+            self.package()
+    def test_legacy_storage_layout_refused(self):
+        path = self.build / 'partition-table.bin'
+        path.write_bytes(path.read_bytes().replace(b'factory_v2', b'factory\0\0\0'))
         with self.assertRaisesRegex(ValueError, 'Partition table'):
             self.package()
     def test_embedded_version_must_match(self):

@@ -58,6 +58,8 @@ void console_notify(const char *fmt, ...)
     usb_serial_jtag_write_bytes(buf, strlen(buf), pdMS_TO_TICKS(50));
 }
 
+
+
 static void cmd_help(const char *arg)
 {
     (void)arg;

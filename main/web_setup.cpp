@@ -58,7 +58,7 @@ static void cmd_web(const char *arg)
         cJSON_AddBoolToObject(response, "ok", true);
         cJSON_AddNumberToObject(response, "protocol", 1);
         cJSON_AddStringToObject(response, "board", "nucula-v2");
-        cJSON_AddStringToObject(response, "storage_schema", "nucula-nvs-v1");
+        cJSON_AddStringToObject(response, "storage_schema", "nucula-nvs-v2");
         cJSON_AddStringToObject(response, "version", esp_app_get_description()->version);
         cJSON_AddBoolToObject(response, "storage_ready", s_storage_ready);
         cJSON_AddBoolToObject(response, "configured", wifi_setup_configured());

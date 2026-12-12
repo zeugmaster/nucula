@@ -7,6 +7,10 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Match the Rev B bootloader; app-only QIO updates misread NVS under DIO boot.
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
 
 # Size optimization: -Os instead of -Og saves ~100-150KB
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
@@ -52,5 +56,5 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 # inside the cached esp_http_client handles (http.c connection cache).
 CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 
-# Native USB console avoids UART0 RX on GPIO20 (keyboard INT_N on v2).
+# Native USB leaves GPIO20 free for the Rev B keypad interrupt.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

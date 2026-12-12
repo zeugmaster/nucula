@@ -35,14 +35,21 @@ Replace the port as needed. Exit the monitor with `Ctrl+]`.
 Use `help` to list console commands and `status` to check the device.
 Do not erase flash on a device holding funds: NVS stores the wallet seed and proofs.
 
-## Rev-A prototypes
+## Rev-B hardware and keyset v3
 
-`main` contains the firmware used for Rev-A bring-up. The display is held off;
-the keyboard can remain disconnected. With a battery attached, tap RESET after
-reconnecting USB if the serial port does not appear.
+This firmware targets Nucula v2 Rev B (ESP32-C3-MINI-1-H4X, 4 MB), with the
+SSD1309 display enabled and DIO flash mode. The shared I²C bus uses GPIO4/5;
+NFC IRQ/VEN use GPIO6/7; display power/reset use GPIO3/10. The keyboard may be
+absent. Preserve the existing partition table and wallet NVS when updating.
 
-The verified firmware image is recorded in [docs/rev-a-firmware.json](docs/rev-a-firmware.json).
-That record describes the earlier on-device build, not the USB setup preview.
+Keyset v3 supports BLS verification and NutRoot signatures for mint, receive,
+swap and melt, alongside legacy keysets. Interrupted transactions retain a
+recovery journal; `recover` retries recovery and `stickup <mint_idx>` exports
+one mint. See [keyset v3 compatibility and validation](docs/keyset-v3.md) for
+protocol scope, recovery limits and reproducible tests.
+
+Do not flash this display-enabled build onto the original Rev-A display wiring.
+The earlier headless image is recorded in [docs/rev-a-firmware.json](docs/rev-a-firmware.json).
 
 ## USB setup protocol
 

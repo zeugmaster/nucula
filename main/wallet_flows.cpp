@@ -1,4 +1,8 @@
 #include "wallet.hpp"
+#include "nutroot_wallet.hpp"
+#include <set>
+#include <climits>
+#include <esp_random.h>
 #include "wallet_internal.hpp"
 #include "cashu_json.hpp"
 #include "crypto.h"
@@ -218,18 +222,6 @@ static bool mint_get(const char* op, const std::string& url, T& out,
 // Proof plumbing shared by the flows
 // -------------------------------------------------------------------------
 
-// Outgoing inputs never carry their DLEQ (the mint already knows its own
-// signatures; forwarding `r` would be pointless). Witnesses ride along.
-static std::vector<Proof> strip_dleq_for_send(const std::vector<Proof>& in)
-{
-    std::vector<Proof> out;
-    out.reserve(in.size());
-    for (const auto& p : in)
-        out.push_back(Proof{p.id, p.amount, p.secret, p.C,
-                            std::nullopt, p.witness});
-    return out;
-}
-
 // NUT-11: any input whose secret is a P2PK structured secret locked to
 // our pubkey gets a witness signature attached. Inputs locked to someone
 // else are refused; unlocked inputs are a no-op (parse_nut10_secret
@@ -259,31 +251,9 @@ static bool attach_p2pk_witnesses(secp256k1_context* ctx,
         char sig_hex[129];
         bytes_to_hex(sig, 64, sig_hex);
 
-        cJSON* witness = cJSON_CreateObject();
-        cJSON* arr = cJSON_CreateArray();
-        cJSON_AddItemToArray(arr, cJSON_CreateString(sig_hex));
-        cJSON_AddItemToObject(witness, "signatures", arr);
-        char* w = cJSON_PrintUnformatted(witness);
-        p.witness = std::string(w ? w : "");
-        if (w) cJSON_free(w);
-        cJSON_Delete(witness);
+        p.witness = std::string("{\"signatures\":[\"") + sig_hex + "\"]}";
     }
     return true;
-}
-
-// Take ownership of freshly unblinded proofs: clear the single-use
-// witnesses (DLEQ stays so the proof can be forwarded, NUT-12 Carol-mode),
-// append to proofs_, return their sum. Callers keep their own
-// save_proofs() call and log line.
-int64_t Wallet::adopt_proofs(std::vector<Proof>& fresh)
-{
-    int64_t sum = 0;
-    for (auto& p : fresh) {
-        p.witness = std::nullopt;
-        sum += p.amount;
-        proofs_.push_back(p);
-    }
-    return sum;
 }
 
 // NUT-08: blank change outputs needed to cover any change up to
@@ -307,6 +277,9 @@ bool Wallet::swap(std::vector<Proof>& inputs, int amount,
                   std::vector<Proof>& change)
 {
     last_error_ = {};
+    // Release cached TLS buffers before allocating the signed request and journal.
+    http_close_all();
+    if (has_pending_operation()) { recover_pending_operation(); return false; }
     if (inputs.empty()) {
         ESP_LOGE(TAG, "swap: no inputs");
         return false;
@@ -329,10 +302,11 @@ bool Wallet::swap(std::vector<Proof>& inputs, int amount,
 
     int fee = calculate_fee(inputs);
     int64_t input_sum = proofs_sum(inputs);
+    if (input_sum <= fee || input_sum > INT32_MAX) return false;
 
     int return_amount, change_amount;
     if (amount >= 0) {
-        if (input_sum < amount + fee) {
+        if (input_sum < static_cast<int64_t>(amount) + fee) {
             ESP_LOGE(TAG, "swap: insufficient inputs (%lld < %d + %d)",
                      (long long)input_sum, amount, fee);
             return false;
@@ -356,25 +330,50 @@ bool Wallet::swap(std::vector<Proof>& inputs, int amount,
     if (!generate_outputs(combined, ks->id, blinding))
         return false;
 
-    std::vector<Proof> stripped = strip_dleq_for_send(inputs);
-    if (!attach_p2pk_witnesses(ctx_, stripped))
-        return false;
-
-    SwapRequest req{stripped, blinding.outputs};
-    std::string body = serialize(req);
+    std::string body;
+    {
+        SwapRequest req{inputs, blinding.outputs};
+        if (!attach_p2pk_witnesses(ctx_, req.inputs) ||
+            !nutroot_sign_proofs(ctx_, req.inputs, req.outputs, p2pk_privkey())) return false;
+        body = serialize(req);
+    }
     if (body.empty()) {
         ESP_LOGE(TAG, "swap: request serialization failed");
         return false;
     }
 
-    SwapResponse swap_resp;
-    if (!mint_post("swap", mint_url_ + "/v1/swap", body.c_str(), swap_resp,
-                   &last_error_))
+    if (!begin_operation("/v1/swap", body, blinding)) return false;
+    std::string url = mint_url_ + "/v1/swap";
+    http_response_t resp = {};
+    esp_err_t err = http_post_json(url.c_str(), body.c_str(), &resp);
+    if (err != ESP_OK || !resp.body) {
+        ESP_LOGE(TAG, "swap POST failed: %s", esp_err_to_name(err));
+        http_response_free(&resp);
         return false;
+    }
+
+    if (resp.status != 200) {
+        decode_mint_error(resp, last_error_);
+        log_mint_error("swap", last_error_);
+        int code = last_error_.code;
+        if (resp.status == 400 && code != 0) clear_operation();
+        http_response_free(&resp);
+        return false;
+    }
+
+    SwapResponse swap_resp;
+    bool parsed = deserialize(resp.body, swap_resp);
+    http_response_free(&resp);
+    if (!parsed) {
+        ESP_LOGE(TAG, "swap: failed to parse response");
+        return false;
+    }
 
     std::vector<Proof> all_proofs;
     if (!unblind_signatures(swap_resp.signatures, blinding, *ks, all_proofs))
         return false;
+
+    if (!finish_operation(inputs, all_proofs)) return false;
 
     // Separate send proofs from change proofs
     new_proofs.clear();
@@ -403,6 +402,132 @@ bool Wallet::swap(std::vector<Proof>& inputs, int amount,
 // Receive (swap a token for new proofs)
 // -------------------------------------------------------------------------
 
+bool Wallet::verify_incoming_proofs(const std::vector<Proof>& inputs, bool offline)
+{
+    http_close_all();
+    // Batch accumulator for suites with intrinsic verification (v3): one
+    // pairing-batch call per token covers every such proof.
+    std::vector<unsigned char> batch_Ks, batch_Cs;
+    std::vector<std::vector<unsigned char>> messages(inputs.size());
+    std::vector<const unsigned char*> batch_secrets;
+    std::vector<size_t> batch_secret_lens;
+    const cashu_suite_t* batch_suite = nullptr;
+    std::set<std::string> seen;
+
+    for (size_t i = 0; i < inputs.size(); i++) {
+        const auto& p = inputs[i];
+        if (p.amount <= 0 || !seen.insert(p.secret).second) return false;
+        if (keyset_version(p.id) == KeysetVersion::v3 &&
+            (p.id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+             p.C.find_first_not_of("0123456789abcdef") != std::string::npos)) return false;
+        const cashu_suite_t* suite = suite_for_id(p.id);
+        const Keyset* ks = keyset_for_id(p.id);
+        if (!suite || !ks) {
+            ESP_LOGE(TAG, "verify: no suite/keyset for id %s on proof[%d]",
+                     p.id.c_str(), (int)i);
+            return false;
+        }
+
+        if (p.dleq && !suite->has_dleq) return false;
+
+        if (suite->verify_proofs) {
+            if (batch_suite && batch_suite != suite) {
+                // Only one intrinsic-verify suite exists (BLS); refuse odd mixes
+                // rather than mis-batching across schemes.
+                ESP_LOGE(TAG, "verify: mixed verify_proofs suites in one token");
+                return false;
+            }
+            batch_suite = suite;
+            const size_t plen = suite->point_len;
+            const size_t klen = suite->mint_key_len;
+            if (plen > CASHU_MAX_POINT_LEN || klen > CASHU_MAX_MINTKEY_LEN)
+                return false;
+            std::string K_hex;
+            if (!keyset_key_hex_for_amount(*ks, (uint64_t)p.amount, K_hex))
+                return false;
+            const size_t koff = batch_Ks.size(), coff = batch_Cs.size();
+            batch_Ks.resize(koff + klen);
+            batch_Cs.resize(coff + plen);
+            if (K_hex.size() != klen * 2 ||
+                !hex_to_bytes(K_hex.c_str(), batch_Ks.data() + koff, klen)) {
+                ESP_LOGE(TAG, "verify: invalid mint key hex on proof[%d]", (int)i);
+                return false;
+            }
+            if (p.C.size() != plen * 2 ||
+                !hex_to_bytes(p.C.c_str(), batch_Cs.data() + coff, plen)) {
+                ESP_LOGE(TAG, "verify: invalid C hex on proof[%d]", (int)i);
+                return false;
+            }
+            unsigned char spend_key[32];
+            bool spendable=nutroot_spend_key(ctx_,p,p2pk_privkey(),spend_key,offline);
+            volatile unsigned char* wipe=spend_key;for(unsigned j=0;j<32;j++)wipe[j]=0;
+            if(!spendable||!proof_secret_bytes(p,messages[i]))return false;
+            batch_secrets.push_back(messages[i].data());
+            batch_secret_lens.push_back(messages[i].size());
+            continue;
+        }
+
+        // NUT-12 (Carol-side): if a transferred secp proof carries a DLEQ with
+        // the sender's blinding factor `r`, verify it against the keyset's
+        // pubkey for that amount. A missing DLEQ is allowed (warn only) since
+        // senders are not required to forward it.
+        if (!p.dleq || !p.dleq->r) {
+            ESP_LOGW(TAG, "verify: proof[%d] has no DLEQ (accepting)", (int)i);
+            continue;
+        }
+        const size_t plen = suite->point_len;
+        const size_t klen = suite->mint_key_len;
+        if (plen > CASHU_MAX_POINT_LEN || klen > CASHU_MAX_MINTKEY_LEN)
+            return false;
+
+        std::string A_hex;
+        if (!keyset_key_hex_for_amount(*ks, (uint64_t)p.amount, A_hex))
+            return false;
+        unsigned char A_bytes[CASHU_MAX_MINTKEY_LEN];
+        if (A_hex.size() != klen * 2 || !hex_to_bytes(A_hex.c_str(), A_bytes, klen)) {
+            ESP_LOGE(TAG, "verify: invalid mint key hex on proof[%d]", (int)i);
+            return false;
+        }
+        unsigned char C_bytes[CASHU_MAX_POINT_LEN];
+        if (p.C.size() != plen * 2 || !hex_to_bytes(p.C.c_str(), C_bytes, plen)) {
+            ESP_LOGE(TAG, "verify: invalid C hex on proof[%d]", (int)i);
+            return false;
+        }
+        unsigned char e_b[32], s_b[32], r_b[32];
+        if (!hex_to_bytes(p.dleq->e.c_str(), e_b, 32) ||
+            !hex_to_bytes(p.dleq->s.c_str(), s_b, 32) ||
+            !hex_to_bytes(p.dleq->r->c_str(), r_b, 32)) {
+            ESP_LOGE(TAG, "verify: invalid dleq hex on proof[%d]", (int)i);
+            return false;
+        }
+        if (!suite->verify_dleq_unblinded((void*)ctx_, A_bytes, klen,
+                                          C_bytes, plen,
+                                          (const unsigned char*)p.secret.c_str(),
+                                          p.secret.size(), e_b, s_b, r_b)) {
+            ESP_LOGE(TAG, "dleq verification failed for proof[%d] amount=%d",
+                     (int)i, p.amount);
+            return false;
+        }
+    }
+
+    if (batch_suite && !batch_secrets.empty()) {
+        if (!batch_suite->verify_proofs((void*)ctx_, batch_secrets.size(),
+                                        batch_Ks.data(), batch_Cs.data(),
+                                        batch_secrets.data(),
+                                        batch_secret_lens.data())) {
+#if CASHU_REQUIRE_PROOF_VERIFY
+            ESP_LOGE(TAG, "incoming proof verification failed (%d proofs)",
+                     (int)batch_secrets.size());
+            return false;
+#else
+            ESP_LOGW(TAG, "incoming proof verification failed (%d proofs)",
+                     (int)batch_secrets.size());
+#endif
+        }
+    }
+    return true;
+}
+
 bool Wallet::receive(const Token& token, std::vector<Proof>& proofs_out)
 {
     last_error_ = {};
@@ -411,9 +536,12 @@ bool Wallet::receive(const Token& token, std::vector<Proof>& proofs_out)
         return false;
     }
 
+    // Copy proofs and normalize their (possibly short-form) keyset ids to our
+    // stored full ids, so DLEQ checks and the swap can locate the keyset and
+    // the mint receives full ids in the request. Refresh from the mint once if
+    // a keyset is unknown.
     std::vector<Proof> inputs = token.proofs;
-    if (!normalize_input_keyset_ids(inputs))
-        return false;
+    if (!normalize_input_keyset_ids(inputs)) return false;
 
     // Unit checks: all proofs must share one unit (mint error 11009) and
     // the token's declared unit must match the keyset-resolved one (11010).
@@ -431,7 +559,9 @@ bool Wallet::receive(const Token& token, std::vector<Proof>& proofs_out)
         return false;
     }
 
-    if (!verify_forwarded_dleq(inputs))
+    // Verify what is verifiable offline before swapping: forwarded DLEQs on
+    // secp proofs, the intrinsic pairing batch on v3 proofs.
+    if (!verify_incoming_proofs(inputs))
         return false;
 
     std::vector<Proof> new_proofs, change;
@@ -443,12 +573,14 @@ bool Wallet::receive(const Token& token, std::vector<Proof>& proofs_out)
     proofs_out.insert(proofs_out.end(), new_proofs.begin(), new_proofs.end());
     proofs_out.insert(proofs_out.end(), change.begin(), change.end());
 
-    int64_t got = adopt_proofs(proofs_out);
+    // Witnesses are single-use and don't survive a swap. DLEQ is preserved
+    // so the proof can be forwarded later (NUT-12 Carol-mode).
+    for (auto& p : proofs_out)
+        p.witness = std::nullopt;
 
     char amt[48];
-    format_amount(amt, sizeof(amt), got, unit.c_str());
+    format_amount(amt, sizeof(amt), proofs_sum(proofs_out), unit.c_str());
     ESP_LOGI(TAG, "received %s (%d proofs)", amt, (int)proofs_out.size());
-    save_proofs();
     return true;
 }
 
@@ -484,67 +616,42 @@ bool Wallet::normalize_input_keyset_ids(std::vector<Proof>& inputs)
 // sender's blinding factor `r`, verify it against the keyset's pubkey for
 // that amount before swapping. A missing DLEQ is allowed (warn only)
 // since senders are not required to forward it.
-bool Wallet::verify_forwarded_dleq(const std::vector<Proof>& inputs) const
-{
-    for (size_t i = 0; i < inputs.size(); i++) {
-        const auto& p = inputs[i];
-        if (!p.dleq || !p.dleq->r) {
-            ESP_LOGW(TAG, "receive: proof[%d] has no DLEQ (accepting)", (int)i);
-            continue;
-        }
-        const cashu_suite_t* suite = suite_for_id(p.id);
-        const Keyset* ks = keyset_for_id(p.id);
-        if (!suite || !ks) {
-            ESP_LOGE(TAG, "receive: no suite/keyset for id %s on proof[%d]",
-                     p.id.c_str(), (int)i);
-            return false;
-        }
-        if (!suite->has_dleq)
-            continue;  // scheme carries no DLEQ to verify
-        const size_t plen = suite->pubkey_len;
-        if (plen > CASHU_MAX_POINT_LEN)
-            return false;
 
-        std::string A_hex;
-        if (!keyset_key_hex_for_amount(*ks, (uint64_t)p.amount, A_hex))
-            return false;
-        unsigned char A_bytes[CASHU_MAX_POINT_LEN];
-        if (A_hex.size() != plen * 2 || !hex_to_bytes(A_hex.c_str(), A_bytes, plen)) {
-            ESP_LOGE(TAG, "receive: invalid mint key hex on proof[%d]", (int)i);
-            return false;
-        }
-        unsigned char C_bytes[CASHU_MAX_POINT_LEN];
-        if (p.C.size() != plen * 2 || !hex_to_bytes(p.C.c_str(), C_bytes, plen)) {
-            ESP_LOGE(TAG, "receive: invalid C hex on proof[%d]", (int)i);
-            return false;
-        }
-        unsigned char e_b[32], s_b[32], r_b[32];
-        if (!hex_to_bytes(p.dleq->e.c_str(), e_b, 32) ||
-            !hex_to_bytes(p.dleq->s.c_str(), s_b, 32) ||
-            !hex_to_bytes(p.dleq->r->c_str(), r_b, 32)) {
-            ESP_LOGE(TAG, "receive: invalid dleq hex on proof[%d]", (int)i);
-            return false;
-        }
-        if (!suite->verify_dleq_unblinded((void*)ctx_, A_bytes, plen,
-                                          C_bytes, plen,
-                                          (const unsigned char*)p.secret.c_str(),
-                                          p.secret.size(), e_b, s_b, r_b)) {
-            ESP_LOGE(TAG, "dleq verification failed for proof[%d] amount=%d",
-                     (int)i, p.amount);
-            return false;
-        }
-    }
-    return true;
-}
 
 // -------------------------------------------------------------------------
 // NUT-04: Mint tokens (method-generic)
 // -------------------------------------------------------------------------
 
+static bool quote_lock_key(const secp256k1_context* ctx, const std::string& pubkey,
+                           unsigned char key[32], bool save)
+{
+    unsigned char hash[32];char hex[65],name[16];
+    if(pubkey.size()!=66||!cashu_sha256(reinterpret_cast<const unsigned char*>(pubkey.data()),pubkey.size(),hash))return false;
+    bytes_to_hex(hash,32,hex);snprintf(name,sizeof(name),"q_%.13s",hex);
+    nvs_handle_t handle;
+    if(nvs_open(NVS_NS,save?NVS_READWRITE:NVS_READONLY,&handle)!=ESP_OK)return false;
+    size_t length=32;unsigned char existing[32];
+    esp_err_t err=nvs_get_blob(handle,name,existing,&length);
+    if(save) {
+        if(err==ESP_ERR_NVS_NOT_FOUND)err=nvs_set_blob(handle,name,key,32);
+        else if(err==ESP_OK&&(length!=32||memcmp(existing,key,32)))err=ESP_FAIL;
+        if(err==ESP_OK)err=nvs_commit(handle);
+    } else if(err==ESP_OK&&length==32)memcpy(key,existing,32);
+    else err=ESP_FAIL;
+    volatile unsigned char* wipe=existing;for(unsigned j=0;j<32;j++)wipe[j]=0;
+    nvs_close(handle);
+    if(err!=ESP_OK)return false;
+    secp256k1_pubkey point;unsigned char serialized[33];length=33;char expected[67];
+    if(!secp256k1_ec_pubkey_create(ctx,&point,key)||
+       !secp256k1_ec_pubkey_serialize(ctx,serialized,&length,&point,SECP256K1_EC_COMPRESSED))return false;
+    bytes_to_hex(serialized,33,expected);return pubkey==expected;
+}
+
 bool Wallet::request_mint_quote(int amount, const std::string& unit,
                                 const std::string& method, MintQuote& quote_out)
 {
     last_error_ = {};
+    if (has_pending_operation()) { recover_pending_operation(); return false; }
     // Both strings reach the URL/body — enforce the NUT-04 charset before
     // interpolation (console input flows through here).
     if (!unit_token_valid(unit.c_str()) || !unit_token_valid(method.c_str())) {
@@ -563,9 +670,30 @@ bool Wallet::request_mint_quote(int amount, const std::string& unit,
         return false;
     }
 
+    std::string lock_pubkey;
+    const Keyset* quote_keyset=active_keyset_for_mint(unit);
+    if(quote_keyset&&keyset_version(quote_keyset->id)==KeysetVersion::v3) {
+        unsigned char key[32];secp256k1_pubkey point;bool valid=false;
+        if (has_seed()) {
+            if (!info_ && !load_mint_info()) return false;
+            valid = generate_quote_key(info_->pubkey, key) && secp256k1_ec_pubkey_create(ctx_, &point, key);
+        } else {
+            for(int tries=0;tries<8&&!valid;tries++) {
+                esp_fill_random(key,32);valid=secp256k1_ec_pubkey_create(ctx_,&point,key);
+            }
+        }
+        unsigned char serialized[33];size_t len=33;char hex[67];
+        if(valid)valid=secp256k1_ec_pubkey_serialize(ctx_,serialized,&len,&point,SECP256K1_EC_COMPRESSED);
+        if(valid) {bytes_to_hex(serialized,33,hex);lock_pubkey=hex;valid=quote_lock_key(ctx_,lock_pubkey,key,true);}
+        volatile unsigned char* wipe=key;for(unsigned i=0;i<32;i++)wipe[i]=0;
+        if(!valid)return false;
+    }
     cJSON* body = cJSON_CreateObject();
-    cJSON_AddNumberToObject(body, "amount", amount);
-    cJSON_AddStringToObject(body, "unit", unit.c_str());
+    if(!body||!cJSON_AddNumberToObject(body,"amount",amount)||
+       !cJSON_AddStringToObject(body,"unit",unit.c_str())||
+       (!lock_pubkey.empty()&&!cJSON_AddStringToObject(body,"pubkey",lock_pubkey.c_str()))) {
+        cJSON_Delete(body);return false;
+    }
     char* body_str = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!body_str) {
@@ -573,11 +701,31 @@ bool Wallet::request_mint_quote(int amount, const std::string& unit,
         return false;
     }
 
-    bool ok = mint_post("mint quote", mint_url_ + "/v1/mint/quote/" + method,
-                        body_str, quote_out, &last_error_);
+    std::string url = mint_url_ + "/v1/mint/quote/" + method;
+    http_response_t resp = {};
+    esp_err_t err = http_post_json(url.c_str(), body_str, &resp);
     cJSON_free(body_str);
-    if (!ok)
+
+    if (err != ESP_OK || !resp.body) {
+        ESP_LOGE(TAG, "mint quote POST failed: %s", esp_err_to_name(err));
+        http_response_free(&resp);
         return false;
+    }
+    if (resp.status != 200) {
+        decode_mint_error(resp, last_error_);
+        log_mint_error("mint quote", last_error_);
+        http_response_free(&resp);
+        return false;
+    }
+
+    bool ok = deserialize(resp.body, quote_out);
+    http_response_free(&resp);
+    if (!ok) {
+        ESP_LOGE(TAG, "mint quote: failed to parse response");
+        return false;
+    }
+
+    if(!lock_pubkey.empty()&&quote_out.pubkey!=lock_pubkey)return false;
 
     // Stamp what we asked for when the mint omits the echo, so mint_tokens
     // targets the right keyset and endpoint.
@@ -601,11 +749,35 @@ bool Wallet::check_mint_quote(const std::string& quote_id,
         return false;
     }
 
-    if (!mint_get("check mint quote",
-                  mint_url_ + "/v1/mint/quote/" + method + "/" + quote_id,
-                  quote_out, &last_error_, /*quiet=*/true))
-        return false;
+    std::string url = mint_url_ + "/v1/mint/quote/" + method + "/" + quote_id;
+    http_response_t resp = {};
+    esp_err_t err = http_get(url.c_str(), &resp);
 
+    if (err != ESP_OK || !resp.body) {
+        ESP_LOGD(TAG, "check mint quote GET failed: %s", esp_err_to_name(err));
+        http_response_free(&resp);
+        return false;
+    }
+    if (resp.status != 200) {
+        ESP_LOGD(TAG, "check mint quote: mint returned %d", resp.status);
+        http_response_free(&resp);
+        return false;
+    }
+
+    MintQuote fresh;
+    bool ok = deserialize(resp.body, fresh);
+    http_response_free(&resp);
+    if (!ok) {
+        ESP_LOGD(TAG, "check mint quote: failed to parse response");
+        return false;
+    }
+
+    if (fresh.quote != quote_id) return false;
+    if (quote_out.quote == quote_id &&
+        ((quote_out.updated_at && (!fresh.updated_at || *fresh.updated_at < *quote_out.updated_at)) ||
+         (quote_out.amount_paid && (!fresh.amount_paid || *fresh.amount_paid < *quote_out.amount_paid)) ||
+         (quote_out.amount_issued && (!fresh.amount_issued || *fresh.amount_issued < *quote_out.amount_issued)))) return false;
+    quote_out = std::move(fresh);
     if (quote_out.method.empty())
         quote_out.method = method;
 
@@ -618,6 +790,10 @@ bool Wallet::check_mint_quote(const std::string& quote_id,
 bool Wallet::mint_tokens(const MintQuote& quote, int amount)
 {
     last_error_ = {};
+    // Release cached TLS buffers before allocating the signed request and journal.
+    http_close_all();
+    if (has_pending_operation()) { recover_pending_operation(); return false; }
+    if (amount <= 0) return false;
     const std::string unit = quote.unit.empty() ? std::string("sat") : quote.unit;
     const std::string method = quote.method.empty() ? std::string("bolt11")
                                                     : quote.method;
@@ -637,28 +813,60 @@ bool Wallet::mint_tokens(const MintQuote& quote, int amount)
     if (!generate_outputs(amounts, ks->id, blinding))
         return false;
 
-    MintRequest req{quote.quote, blinding.outputs};
+    MintRequest req{quote.quote, blinding.outputs, std::nullopt};
+    if(keyset_version(ks->id)==KeysetVersion::v3) {
+        unsigned char key[32]={0};std::string signature;
+        bool ok=quote_lock_key(ctx_,quote.pubkey,key,false)&&
+                nutroot_sign_quote(ctx_,quote,amount,blinding.outputs,key,signature);
+        volatile unsigned char* wipe=key;for(unsigned i=0;i<32;i++)wipe[i]=0;
+        if(!ok)return false;
+        req.signature=std::move(signature);
+    }
     std::string body = serialize(req);
     if (body.empty()) {
         ESP_LOGE(TAG, "mint: request serialization failed");
         return false;
     }
 
-    MintResponse mint_resp;
-    if (!mint_post("mint", mint_url_ + "/v1/mint/" + method, body.c_str(),
-                   mint_resp, &last_error_))
+    if (!begin_operation("/v1/mint/" + method, body, blinding)) return false;
+    std::string url = mint_url_ + "/v1/mint/" + method;
+    http_response_t resp = {};
+    esp_err_t err = http_post_json(url.c_str(), body.c_str(), &resp);
+    if (err != ESP_OK || !resp.body) {
+        ESP_LOGE(TAG, "mint POST failed: %s", esp_err_to_name(err));
+        http_response_free(&resp);
         return false;
+    }
+    if (resp.status != 200) {
+        decode_mint_error(resp, last_error_);
+        log_mint_error("mint", last_error_);
+        int code = last_error_.code;
+        if (resp.status == 400 && code != 0) clear_operation();
+        http_response_free(&resp);
+        return false;
+    }
+
+    MintResponse mint_resp;
+    bool parsed = deserialize(resp.body, mint_resp);
+    http_response_free(&resp);
+    if (!parsed) {
+        ESP_LOGE(TAG, "mint: failed to parse response");
+        return false;
+    }
 
     std::vector<Proof> new_proofs;
     if (!unblind_signatures(mint_resp.signatures, blinding, *ks, new_proofs))
         return false;
 
-    int64_t got = adopt_proofs(new_proofs);
+    // Witnesses are single-use; DLEQ stays so the proof can be forwarded.
+    for (auto& p : new_proofs)
+        p.witness = std::nullopt;
+
+    if (!finish_operation({}, new_proofs)) return false;
 
     char amt[48];
-    format_amount(amt, sizeof(amt), got, unit.c_str());
+    format_amount(amt, sizeof(amt), proofs_sum(new_proofs), unit.c_str());
     ESP_LOGI(TAG, "minted %s (%d proofs)", amt, (int)new_proofs.size());
-    save_proofs();
     return true;
 }
 
@@ -742,7 +950,12 @@ bool Wallet::check_melt_quote(const std::string& quote_id,
 bool Wallet::melt_tokens(const MeltQuote& quote, int& change_amount)
 {
     last_error_ = {};
+    // Release cached TLS buffers before allocating the signed request and journal.
+    http_close_all();
     change_amount = 0;
+    if (has_pending_operation()) { recover_pending_operation(); return false; }
+    if (quote.amount <= 0 || quote.fee_reserve < 0 ||
+        static_cast<int64_t>(quote.amount) + quote.fee_reserve > INT32_MAX) return false;
 
     const std::string unit = quote.unit.empty() ? std::string("sat") : quote.unit;
     const std::string method = quote.method.empty() ? std::string("bolt11")
@@ -762,18 +975,20 @@ bool Wallet::melt_tokens(const MeltQuote& quote, int& change_amount)
     std::vector<Proof> selected, leftover;
     if (!select_proofs(needed, unit, selected, leftover))
         return false;
+    std::vector<Proof>().swap(leftover);
 
-    int input_sum = 0;
-    for (const auto& p : selected)
-        input_sum += p.amount;
+    int64_t selected_sum = proofs_sum(selected);
+    if (selected_sum > INT32_MAX) return false;
+    int input_sum = static_cast<int>(selected_sum);
     int input_fee = calculate_fee(selected);
 
     // Max possible change: if actual LN fee is 0, we get back fee_reserve + excess
     int max_change = input_sum - quote.amount - input_fee;
     if (max_change < 0) max_change = 0;
 
-    // NUT-08 blank outputs for change (amount=0, mint assigns values)
+    // Generate blank outputs for change (amount=0, mint assigns values)
     int n_blank = blank_output_count(max_change);
+
     BlindingData change_blinding;
     if (n_blank > 0) {
         std::vector<int> blank_amounts(n_blank, 0);
@@ -781,70 +996,90 @@ bool Wallet::melt_tokens(const MeltQuote& quote, int& change_amount)
             return false;
     }
 
-    MeltRequest req;
-    req.quote = quote.quote;
-    req.inputs = strip_dleq_for_send(selected);
-    if (n_blank > 0)
-        req.outputs = change_blinding.outputs;
-
-    std::string body = serialize(req);
+    std::string body;
+    {
+        MeltRequest req;
+        req.quote = quote.quote;
+        req.inputs = selected;
+        if (n_blank > 0) req.outputs = change_blinding.outputs;
+        nutroot_quote_t melt_input = {};
+        melt_input.amount = static_cast<uint64_t>(quote.amount) + quote.fee_reserve;
+        melt_input.quote_id = quote.quote.c_str();
+        if (!attach_p2pk_witnesses(ctx_, req.inputs) ||
+            !nutroot_sign_proofs(ctx_, req.inputs, change_blinding.outputs,
+                                 p2pk_privkey(), &melt_input)) return false;
+        body = serialize(req);
+    }
     if (body.empty()) {
         ESP_LOGE(TAG, "melt: request serialization failed");
         return false;
     }
 
-    MeltQuote melt_resp;
-    if (!mint_post("melt", mint_url_ + "/v1/melt/" + method, body.c_str(),
-                   melt_resp, &last_error_, /*timeout_ms=*/120000))
+    if (!begin_operation("/v1/melt/" + method, body, change_blinding)) return false;
+    std::string url = mint_url_ + "/v1/melt/" + method;
+    http_response_t resp = {};
+    esp_err_t err = http_post_json_timeout(url.c_str(), body.c_str(), &resp, 120000);
+    if (err != ESP_OK || !resp.body) {
+        ESP_LOGE(TAG, "melt POST failed: %s", esp_err_to_name(err));
+        http_response_free(&resp);
         return false;
+    }
+    if (resp.status != 200) {
+        decode_mint_error(resp, last_error_);
+        log_mint_error("melt", last_error_);
+        int code = last_error_.code;
+        if (resp.status == 400 && code != 0) clear_operation();
+        http_response_free(&resp);
+        return false;
+    }
 
-    if (melt_resp.state != "PAID" && melt_resp.state != "PENDING") {
+    MeltQuote melt_resp;
+    bool parsed = deserialize(resp.body, melt_resp);
+    http_response_free(&resp);
+    if (!parsed) {
+        ESP_LOGE(TAG, "melt: failed to parse response");
+        return false;
+    }
+
+    if (melt_resp.state != "PAID") {
         ESP_LOGE(TAG, "melt: unexpected state: %s", melt_resp.state.c_str());
         return false;
     }
 
-    // Remove spent proofs
-    proofs_ = leftover;
+    std::vector<Proof> change_proofs;
+    if (melt_resp.change && melt_resp.change->size() > change_blinding.outputs.size()) return false;
 
-    change_amount = unblind_melt_change(melt_resp, change_blinding, *ks, unit);
+    // Unblind change if returned. The mint may return fewer signatures
+    // than blank outputs we sent (only enough to cover actual change).
+    if (melt_resp.change && !melt_resp.change->empty() && n_blank > 0) {
+        BlindingData truncated = change_blinding;
+        size_t sig_count = melt_resp.change->size();
+        if (sig_count < truncated.outputs.size()) {
+            truncated.outputs.resize(sig_count);
+            truncated.secrets.resize(sig_count);
+            truncated.blinding_factors.resize(sig_count);
+            truncated.spend_info.resize(sig_count);
+        }
+        if (unblind_signatures(*melt_resp.change, truncated, *ks, change_proofs)) {
+            const int64_t returned = proofs_sum(change_proofs);
+            if (returned > max_change) return false;
+            change_amount = static_cast<int>(returned);
+            for (auto& p : change_proofs) p.witness = std::nullopt;
+            char amt[48];
+            format_amount(amt, sizeof(amt), change_amount, unit.c_str());
+            ESP_LOGI(TAG, "melt: received %s change (%d proofs)",
+                     amt, (int)change_proofs.size());
+        } else {
+            ESP_LOGW(TAG, "melt: failed to unblind change signatures");
+            return false;
+        }
+    }
 
-    save_proofs();
+    if (proofs_sum(change_proofs) > max_change || !finish_operation(selected, change_proofs)) return false;
 
     ESP_LOGI(TAG, "melt: state=%s input=%d change=%d",
              melt_resp.state.c_str(), input_sum, change_amount);
     return true;
-}
-
-// Unblind whatever change the mint signed. It may return fewer signatures
-// than the blank outputs we sent (only enough to cover the actual change),
-// so the blinding data is truncated to match. Returns the change amount
-// adopted into proofs_; unblind failure only forfeits change (logged),
-// never the melt itself.
-int Wallet::unblind_melt_change(const MeltQuote& resp,
-                                const BlindingData& blinding,
-                                const Keyset& ks, const std::string& unit)
-{
-    if (!resp.change || resp.change->empty() || blinding.outputs.empty())
-        return 0;
-
-    BlindingData truncated = blinding;
-    size_t sig_count = resp.change->size();
-    if (sig_count < truncated.outputs.size()) {
-        truncated.outputs.resize(sig_count);
-        truncated.secrets.resize(sig_count);
-        truncated.blinding_factors.resize(sig_count);
-    }
-    std::vector<Proof> change_proofs;
-    if (!unblind_signatures(*resp.change, truncated, ks, change_proofs)) {
-        ESP_LOGW(TAG, "melt: failed to unblind change signatures");
-        return 0;
-    }
-    int change_amount = (int)adopt_proofs(change_proofs);
-    char amt[48];
-    format_amount(amt, sizeof(amt), change_amount, unit.c_str());
-    ESP_LOGI(TAG, "melt: received %s change (%d proofs)",
-             amt, (int)change_proofs.size());
-    return change_amount;
 }
 
 } // namespace cashu

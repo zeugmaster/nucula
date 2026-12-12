@@ -2,11 +2,12 @@
 
 #include "driver/gpio.h"
 
-// Board definition: Nucula v2 (ESP32-C3-WROOM-02-N4)
+// Board definition: Nucula v2 Rev B (ESP32-C3-MINI-1-H4X, 4 MB)
 //
 // One shared I2C bus carries all three peripherals, with external pull-ups
-// to 3.0 V. NFC and keypad probe at boot; the disconnected OLED is held off
-// during prototype bring-up. Console + wallet work without peripherals.
+// to 3.0 V. All peripherals probe at boot; OLED boost stays off if absent.
+// Console + wallet work without peripherals. GPIO1 (USB_PRESENT_N) must
+// remain an input: it also controls the hardware USB isolation switch.
 //
 // PN7160-specific pins (IRQ/VEN) live with the driver in nci.h.
 

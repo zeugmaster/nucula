@@ -528,13 +528,28 @@ static void cmd_melt(const char *arg)
 static void cmd_stickup(const char *arg)
 {
     wallet_store_guard guard;
-    (void)arg;
+    int selected = -1;
+    if (arg && *arg) {
+        char *end;
+        long slot = strtol(arg, &end, 10);
+        if (end == arg || *end || slot < 0 || slot >= MAX_MINTS || !wallet_store_get(slot)) {
+            console_print("error: invalid mint index; usage: stickup [mint_idx]\r\n");
+            return;
+        }
+        selected = (int)slot;
+    }
 
     bool any = false;
     for (int i = 0; i < MAX_MINTS; i++) {
+        if (selected >= 0 && i != selected) continue;
         auto *w = wallet_store_get(i);
         if (!w || w->proofs().empty()) continue;
 
+        if (w->has_pending_operation()) {
+            w->recover_pending_operation();
+            console_printf("[%d] pending operation: retry drain after recovery\r\n", i);
+            continue;
+        }
         any = true;
 
         // A token's proofs share one unit, so drain one V4 token per unit.
@@ -594,6 +609,23 @@ static void cmd_stickup(const char *arg)
         ui_refresh();
 }
 
+static void cmd_recover(const char *)
+{
+    if (!wifi_is_connected()) {
+        console_print("recovery requires WiFi\r\n");
+        return;
+    }
+    wallet_store_guard guard;
+    for (int i = 0; i < MAX_MINTS; i++) {
+        auto *w = wallet_store_get(i);
+        if (!w || !w->has_pending_operation()) continue;
+        if (w->keysets().empty()) w->load_keysets();
+        console_printf("[%d] %s\r\n", i, w->recover_pending_operation()
+            ? "recovered" : "still pending; recovery data retained");
+    }
+    ui_refresh();
+}
+
 void commands_wallet_register(void)
 {
     console_register_cmd("status",  cmd_status,  "show system and wallet status");
@@ -604,5 +636,6 @@ void commands_wallet_register(void)
     console_register_cmd("invoice", cmd_invoice,  "invoice <amount> [u=|m=|w=]");
     console_register_cmd("claim",   cmd_claim,    "claim <quote_id> [m=|w=]");
     console_register_cmd("melt",    cmd_melt,     "melt <request> [u=|m=|a=|w=]");
-    console_register_cmd("stickup", cmd_stickup,  "drain wallet into v4 tokens");
+    console_register_cmd("recover", cmd_recover, "recover interrupted wallet operations");
+    console_register_cmd("stickup", cmd_stickup,  "stickup [mint_idx] — export one mint or all mints");
 }

@@ -21,6 +21,15 @@
 #define CASHU_REQUIRE_VALID_KEYSET_ID 1
 #endif
 
+// When set (default), a suite with intrinsic verification (verify_proofs —
+// the v3 pairing check) must pass it on every unblind/receive; 0 downgrades
+// a verification failure to a warning for first bring-up against an
+// experimental v3 mint. Unlike DLEQ there is nothing the mint can omit —
+// verification needs only the published keys — so this should stay 1.
+#ifndef CASHU_REQUIRE_PROOF_VERIFY
+#define CASHU_REQUIRE_PROOF_VERIFY 1
+#endif
+
 namespace cashu {
 
 // NUT-12: Discrete Log Equality proof
@@ -56,6 +65,8 @@ struct Proof {
     std::string C;
     std::optional<DLEQ> dleq;
     std::optional<std::string> witness;
+    // Local/token data; never include this object in a request to a mint.
+    std::optional<std::string> spend_info;
 };
 
 // Sum of proof amounts, 64-bit so a large wallet can't overflow int.
@@ -106,6 +117,8 @@ struct MintQuote {
     int64_t expiry = 0;
     std::optional<int> amount_paid;
     std::optional<int> amount_issued;
+    std::string pubkey;
+    std::optional<int64_t> updated_at;
 
     // Claimable now: paid minus issued when the accounting pair is
     // present, else `amount` iff the legacy state says PAID.
@@ -121,6 +134,7 @@ struct MintQuote {
 struct MintRequest {
     std::string quote;
     std::vector<BlindedMessage> outputs;
+    std::optional<std::string> signature;
 };
 
 struct MintResponse {
@@ -180,6 +194,7 @@ struct MintMethodSetting {
 // the mint will mint/melt. Cached in RAM only, never persisted.
 struct MintInfo {
     std::string name;
+    std::string pubkey;
     std::vector<MintMethodSetting> mint_methods;  // nuts."4".methods
     std::vector<MintMethodSetting> melt_methods;  // nuts."5".methods
 };

@@ -53,7 +53,7 @@ const Keyset* Wallet::active_keyset_for_mint(const std::string& unit) const
 // a ppk sum across different units would be meaningless.
 int Wallet::calculate_fee(const std::vector<Proof>& inputs) const
 {
-    int sum_ppk = 0;
+    int64_t sum_ppk = 0;
     for (const auto& p : inputs) {
         for (const auto& k : keysets_) {
             if (k.id == p.id) {
@@ -62,7 +62,7 @@ int Wallet::calculate_fee(const std::vector<Proof>& inputs) const
             }
         }
     }
-    return (sum_ppk + 999) / 1000;
+    return static_cast<int>(std::min<int64_t>((sum_ppk + 999) / 1000, INT32_MAX));
 }
 
 // -------------------------------------------------------------------------
@@ -165,14 +165,14 @@ bool Wallet::select_proofs(int amount_needed, const std::string& unit,
         return proofs_[a].amount > proofs_[b].amount;
     });
 
-    int sum = 0;
+    int64_t sum = 0;
     bool enough = false;
     for (size_t idx : candidates) {
         if (!enough) {
             selected.push_back(proofs_[idx]);
             sum += proofs_[idx].amount;
             int fee = calculate_fee(selected);
-            if (sum >= amount_needed + fee)
+            if (sum >= static_cast<int64_t>(amount_needed) + fee)
                 enough = true;
         } else {
             remaining.push_back(proofs_[idx]);
@@ -180,8 +180,8 @@ bool Wallet::select_proofs(int amount_needed, const std::string& unit,
     }
 
     if (!enough) {
-        ESP_LOGE(TAG, "select_proofs: insufficient %s balance (%d < %d)",
-                 unit.c_str(), sum, amount_needed);
+        ESP_LOGE(TAG, "select_proofs: insufficient %s balance (%lld < %d)",
+                 unit.c_str(), (long long)sum, amount_needed);
         selected.clear();
         remaining.clear();
         return false;
@@ -195,28 +195,21 @@ bool Wallet::select_proofs(int amount_needed, const std::string& unit,
 
 bool Wallet::clear_proofs()
 {
-    proofs_.clear();
-    return save_proofs();
+    return remove_proofs(proofs_);
 }
 
 bool Wallet::remove_proofs(const std::vector<Proof>& to_remove)
 {
-    std::vector<Proof> kept;
+    if (has_pending_operation()) return false;
+    auto removed = [&](const Proof& proof) {
+        return std::any_of(to_remove.begin(), to_remove.end(),
+                           [&](const Proof& p) { return p.secret == proof.secret; });
+    };
+    std::vector<const Proof*> kept;
     kept.reserve(proofs_.size());
-    for (const auto& p : proofs_) {
-        bool drop = false;
-        for (const auto& r : to_remove)
-            if (r.secret == p.secret) { drop = true; break; }
-        if (!drop)
-            kept.push_back(p);
-    }
-
-    std::vector<Proof> backup = std::move(proofs_);
-    proofs_ = std::move(kept);
-    if (!save_proofs()) {
-        proofs_ = std::move(backup);
-        return false;
-    }
+    for (const auto& proof : proofs_) if (!removed(proof)) kept.push_back(&proof);
+    if (!save_proofs(kept)) return false;
+    proofs_.erase(std::remove_if(proofs_.begin(), proofs_.end(), removed), proofs_.end());
     return true;
 }
 

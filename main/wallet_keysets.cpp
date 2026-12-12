@@ -29,14 +29,14 @@ static bool fetch_keyset_infos(const std::string& mint_url,
         return false;
     }
 
-    cJSON* json = cJSON_Parse(resp.body);
+    cJSON* json = cJSON_ParseWithOpts(resp.body,nullptr,true);
     http_response_free(&resp);
     if (!json) {
         ESP_LOGE(TAG, "failed to parse /v1/keysets JSON");
         return false;
     }
 
-    bool ok = from_json_keyset_info_response(json, infos);
+    bool ok = json_unique_members(json) && from_json_keyset_info_response(json, infos);
     cJSON_Delete(json);
 
     if (!ok || infos.empty()) {
@@ -76,21 +76,20 @@ static bool fetch_all_active_keys(const std::string& mint_url,
         http_response_free(&kresp);
         return false;
     }
-    cJSON* kjson = cJSON_Parse(kresp.body);
+    http_close_all();
+    cJSON* kjson = cJSON_ParseWithOpts(kresp.body,nullptr,true);
     http_response_free(&kresp);
-    if (kjson) {
-        from_json_keyset_response(kjson, keys_resp);
-        cJSON_Delete(kjson);
-    }
-    return true;
+    bool ok = kjson && json_unique_members(kjson) && from_json_keyset_response(kjson, keys_resp);
+    cJSON_Delete(kjson);
+    if (!ok) keys_resp.clear();
+    return ok;
 }
 
 // Join the metadata rows with their keys and apply NUT-02 id validation:
 // re-derive each keyset id from its keys (+unit/fee/expiry for v2) and
 // reject a mint whose claimed id does not match — closing the gap where
-// the mint's claimed id was trusted verbatim. Only v1/v2 ids can be
-// re-derived: v3/BLS crypto is not implemented yet (skip), and legacy
-// pre-NUT-02 ids cannot be re-derived (accept unvalidated, secp).
+// the mint's claimed id was trusted verbatim. Legacy pre-NUT-02 ids
+// cannot be re-derived (accept unvalidated, secp).
 static std::vector<Keyset> build_validated_keysets(
     const std::vector<KeysetInfo>& infos, std::vector<Keyset>& keys_resp)
 {
@@ -118,11 +117,8 @@ static std::vector<Keyset> build_validated_keysets(
         ks.keys = std::move(*keys);
 
         KeysetVersion ver = keyset_version(ks.id);
-        if (ver == KeysetVersion::v3) {
-            ESP_LOGW(TAG, "keyset %s: v3/BLS not supported yet, skipping", ks.id.c_str());
-            continue;
-        }
-        if (ver == KeysetVersion::v1 || ver == KeysetVersion::v2) {
+
+        if (ver == KeysetVersion::v1 || ver == KeysetVersion::v2 || ver == KeysetVersion::v3) {
             if (!verify_keyset_id(ks)) {
 #if CASHU_REQUIRE_VALID_KEYSET_ID
                 ESP_LOGE(TAG, "keyset %s: id != derived %s, rejecting",
@@ -138,6 +134,10 @@ static std::vector<Keyset> build_validated_keysets(
                      ks.id.c_str());
         }
 
+        if (ver == KeysetVersion::v3 && !keyset_keys_distinct(ks)) {
+            ESP_LOGE(TAG, "keyset %s: repeated denomination key", ks.id.c_str());
+            continue;
+        }
         result.push_back(std::move(ks));
     }
     return result;
@@ -173,6 +173,20 @@ bool Wallet::load_keysets()
     if (!fetch_keyset_infos(mint_url_, infos))
         return false;
 
+    // Reuse verified cached keys when the complete advertised inventory is unchanged.
+    bool unchanged = infos.size() == keysets_.size();
+    for (const auto& info : infos) {
+        const Keyset* cached = keyset_for_id(info.id);
+        if (!cached || cached->active != info.active || cached->unit != info.unit ||
+            cached->input_fee_ppk != info.input_fee_ppk || cached->final_expiry != info.final_expiry ||
+            cached->keys.empty() || !verify_keyset_id(*cached) ||
+            (keyset_version(cached->id) == KeysetVersion::v3 && !keyset_keys_distinct(*cached))) {
+            unchanged = false;
+            break;
+        }
+    }
+    if (unchanged) return true;
+
     std::vector<Keyset> keys_resp;
     if (!fetch_all_active_keys(mint_url_, keys_resp))
         return false;
@@ -187,6 +201,10 @@ bool Wallet::load_keysets()
         return false;
 
     bool changed = merge_keysets(result);
+    for (auto& cached : keysets_) {
+        bool active = std::any_of(result.begin(), result.end(), [&](const Keyset& k) { return k.id == cached.id; });
+        if (cached.active != active) { cached.active = active; changed = true; }
+    }
     ESP_LOGI(TAG, "loaded %d keyset(s) from %s (total %d after merge)",
              (int)result.size(), mint_url_.c_str(), (int)keysets_.size());
 
@@ -198,8 +216,8 @@ bool Wallet::load_keysets()
 
     // Each refresh used to rewrite every keyset blob (~16 KB of flash
     // writes) even when nothing changed — which is the common case.
-    if (changed)
-        save_keysets();
+    result.clear(); // Release duplicate BLS key maps before NVS serialization.
+    if (changed && !save_keysets()) return false;
     return true;
 }
 

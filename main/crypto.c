@@ -6,6 +6,10 @@
 #include <mbedtls/md.h>
 #include "secp256k1_extrakeys.h"
 #include "secp256k1_schnorrsig.h"
+#include <secp256k1_nucula.h>
+static unsigned crypto_options = 1; /* Public joint DLEQ multiplications. */
+void cashu_crypto_configure(unsigned options){crypto_options=options;}
+unsigned cashu_crypto_options(void){return crypto_options;}
 
 static const char DOMAIN_SEPARATOR[] = "Secp256k1_HashToCurve_Cashu_";
 #define DOMAIN_SEPARATOR_LEN 28
@@ -123,7 +127,7 @@ int cashu_unblind(const secp256k1_context *ctx,
                   const secp256k1_pubkey *K)
 {
     secp256k1_pubkey rK = *K;
-    if (!secp256k1_ec_pubkey_tweak_mul(ctx, &rK, r))
+    if (!secp256k1_nucula_secret_multiply(ctx, &rK, K, r))
         return 0;
 
     secp256k1_ec_pubkey_negate(ctx, &rK);
@@ -142,6 +146,15 @@ int cashu_verify_dleq(const secp256k1_context *ctx,
                       const unsigned char *e,
                       const unsigned char *s)
 {
+    if(crypto_options & 1) {
+        secp256k1_pubkey calculated[2];
+        int result=secp256k1_nucula_dleq_points(ctx,calculated,A,B_,C_,e,s);
+        if(result>=0) {
+            if(!result)return 0;
+            secp256k1_pubkey keys[4]={calculated[0],calculated[1],*A,*C_};unsigned char expected[32];
+            return hash_e(ctx,expected,keys,4)&&!memcmp(e,expected,32);
+        }
+    }
     /* R1 = s*G - e*A */
     secp256k1_pubkey sG;
     if (!secp256k1_ec_pubkey_create(ctx, &sG, s))
@@ -260,11 +273,17 @@ static void sub256(const unsigned char a[32], const unsigned char b[32],
 /*
  * Build the NUT-13 HMAC-SHA256 KDF message and compute the digest.
  *
- * message = "Cashu_KDF_HMAC_SHA256" || keyset_id_bytes || counter_be64 || type_byte
+ * message = "Cashu_KDF_HMAC_SHA256" || keyset_id_bytes || counter_be64 ||
+ *           type_byte || suffix
+ *
+ * Legacy v1/v2 derivations use an empty suffix. The length-framed v3
+ * derivation lives in nutroot_prepare.c.
  */
-static int nut13_hmac(const unsigned char *seed, size_t seed_len,
-                      const char *keyset_id, uint32_t counter,
-                      unsigned char type_byte, unsigned char digest[32])
+int cashu_nut13_hmac(const unsigned char *seed, size_t seed_len,
+                     const char *keyset_id, uint64_t counter,
+                     unsigned char type_byte,
+                     const unsigned char *suffix, size_t suffix_len,
+                     unsigned char digest[32])
 {
     /* Decode keyset_id from hex to bytes */
     size_t id_hex_len = strlen(keyset_id);
@@ -289,17 +308,18 @@ static int nut13_hmac(const unsigned char *seed, size_t seed_len,
     pos += id_byte_len;
 
     /* counter as big-endian uint64 */
-    msg[pos++] = 0;
-    msg[pos++] = 0;
-    msg[pos++] = 0;
-    msg[pos++] = 0;
-    msg[pos++] = (counter >> 24) & 0xFF;
-    msg[pos++] = (counter >> 16) & 0xFF;
-    msg[pos++] = (counter >> 8) & 0xFF;
-    msg[pos++] = counter & 0xFF;
+    for (int shift = 56; shift >= 0; shift -= 8)
+        msg[pos++] = (unsigned char)(counter >> shift);
 
     /* derivation type */
     msg[pos++] = type_byte;
+
+    if (suffix_len > 0) {
+        if (!suffix || pos + suffix_len > sizeof(msg))
+            return 0;
+        memcpy(msg + pos, suffix, suffix_len);
+        pos += suffix_len;
+    }
 
     /* HMAC-SHA256 */
     const mbedtls_md_info_t *md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
@@ -310,18 +330,20 @@ static int nut13_hmac(const unsigned char *seed, size_t seed_len,
 }
 
 int cashu_derive_secret(const unsigned char *seed, size_t seed_len,
-                        const char *keyset_id, uint32_t counter,
+                        const char *keyset_id, uint64_t counter,
                         unsigned char secret_out[32])
 {
-    return nut13_hmac(seed, seed_len, keyset_id, counter, 0x00, secret_out);
+    return cashu_nut13_hmac(seed, seed_len, keyset_id, counter, 0x00,
+                            NULL, 0, secret_out);
 }
 
 int cashu_derive_r(const unsigned char *seed, size_t seed_len,
-                   const char *keyset_id, uint32_t counter,
+                   const char *keyset_id, uint64_t counter,
                    unsigned char r_out[32])
 {
     unsigned char digest[32];
-    if (!nut13_hmac(seed, seed_len, keyset_id, counter, 0x01, digest))
+    if (!cashu_nut13_hmac(seed, seed_len, keyset_id, counter, 0x01,
+                          NULL, 0, digest))
         return 0;
 
     /* Reduce mod N */
@@ -464,7 +486,8 @@ static int secp_verify_dleq_unblinded(void *ctx,
  * keyset.cpp (suite_for_id owns the version -> suite mapping). */
 const cashu_suite_t cashu_suite_secp256k1 = {
     .name = "secp256k1",
-    .pubkey_len = 33,
+    .point_len = 33,
+    .mint_key_len = 33,
     .scalar_len = 32,
     .can_mint = 1,
     .has_dleq = 1,
@@ -472,6 +495,7 @@ const cashu_suite_t cashu_suite_secp256k1 = {
     .unblind = secp_unblind,
     .verify_dleq = secp_verify_dleq,
     .verify_dleq_unblinded = secp_verify_dleq_unblinded,
+    .verify_proofs = NULL, /* DLEQ needs mint cooperation: no intrinsic check */
     .derive_secret = cashu_derive_secret,
     .derive_r = cashu_derive_r,
 };

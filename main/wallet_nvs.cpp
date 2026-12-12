@@ -1,4 +1,7 @@
 #include "wallet.hpp"
+#include "http.h"
+#include <set>
+#include <memory>
 #include "wallet_internal.hpp"
 #include "cashu_json.hpp"
 
@@ -7,6 +10,9 @@
 #include <cstring>
 #include <esp_log.h>
 #include <nvs.h>
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+#endif
 
 // Per-wallet-slot NVS persistence: mint URL, proof and keyset blobs, and
 // the offline-receive pending-token queue.
@@ -50,25 +56,28 @@ std::string Wallet::load_mint_url_for_slot(int slot)
 
 bool Wallet::erase_nvs()
 {
-    Nvs nvs(NVS_READWRITE);
-    if (!nvs.ok())
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &handle) != ESP_OK)
         return false;
     char key[16];
     slot_key(key, sizeof(key), "url", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     slot_key(key, sizeof(key), "proofs", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
+    slot_key(key, sizeof(key), "op", nvs_slot_);
+    nvs_erase_key(handle, key);
     // Legacy single-blob keyset entry
     slot_key(key, sizeof(key), "keys", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     // Individual keyset entries
     snprintf(key, sizeof(key), "kn_%d", nvs_slot_);
-    nvs_erase_key(nvs.get(), key);
+    nvs_erase_key(handle, key);
     for (int i = 0; i < MAX_KEYSETS; i++) {
         snprintf(key, sizeof(key), "k_%d_%d", nvs_slot_, i);
-        nvs_erase_key(nvs.get(), key);
+        nvs_erase_key(handle, key);
     }
-    esp_err_t err = nvs_commit(nvs.get());
+    esp_err_t err = nvs_commit(handle);
+    nvs_close(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "erase slot %d: commit failed: %s",
                  nvs_slot_, esp_err_to_name(err));
@@ -80,12 +89,24 @@ bool Wallet::erase_nvs()
 
 bool Wallet::save_proofs()
 {
-    std::string blob = proofs_to_json(proofs_);
-    // proofs_to_json returns "" only on allocation failure ("[]" for an
-    // empty wallet). Never let that overwrite stored proofs with nothing —
-    // they are bearer money.
-    if (blob.empty() && !proofs_.empty()) {
+    std::vector<const Proof*> refs;
+    refs.reserve(proofs_.size());
+    for (const auto& proof : proofs_) refs.push_back(&proof);
+    return save_proofs(refs);
+}
+
+bool Wallet::save_proofs(const std::vector<const Proof*>& proofs)
+{
+    // Proof serialization must not compete with idle TLS buffers for heap.
+    http_close_all();
+    std::unique_ptr<char, decltype(&cJSON_free)> blob(proofs_to_json(proofs), cJSON_free);
+    if (!blob) {
         ESP_LOGE(TAG, "save_proofs: serialization failed, keeping stored proofs");
+#ifdef ESP_PLATFORM
+        ESP_LOGE(TAG, "proof storage heap: %u free, %u largest",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+#endif
         return false;
     }
 
@@ -97,7 +118,7 @@ bool Wallet::save_proofs()
 
     char key[16];
     slot_key(key, sizeof(key), "proofs", nvs_slot_);
-    esp_err_t err = nvs_set_blob(nvs.get(), key, blob.data(), blob.size());
+    esp_err_t err = nvs_set_blob(nvs.get(), key, blob.get(), strlen(blob.get()));
     if (err == ESP_OK)
         err = nvs_commit(nvs.get());
 
@@ -106,23 +127,41 @@ bool Wallet::save_proofs()
         return false;
     }
     ESP_LOGI(TAG, "[%d] saved %d proofs (%d bytes)",
-             nvs_slot_, (int)proofs_.size(), (int)blob.size());
+             nvs_slot_, (int)proofs.size(), (int)strlen(blob.get()));
     return true;
 }
 
 bool Wallet::load_proofs()
 {
-    Nvs nvs(NVS_READONLY);
+    proof_storage_error_ = true;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        proof_storage_error_ = err != ESP_ERR_NVS_NOT_FOUND;
+        return false;
+    }
+
     char key[16];
     slot_key(key, sizeof(key), "proofs", nvs_slot_);
-    std::string blob;
-    if (!nvs.get_blob(key, blob))
+    size_t required = 0;
+    err = nvs_get_blob(handle, key, nullptr, &required);
+    if (err != ESP_OK || required == 0) {
+        if (err == ESP_ERR_NVS_NOT_FOUND) proof_storage_error_ = false;
+        nvs_close(handle);
+        return false;
+    }
+
+    std::string blob(required, '\0');
+    err = nvs_get_blob(handle, key, blob.data(), &required);
+    nvs_close(handle);
+    if (err != ESP_OK)
         return false;
 
     std::vector<Proof> loaded;
     if (!proofs_from_json(blob.c_str(), loaded))
         return false;
 
+    proof_storage_error_ = false;
     proofs_ = std::move(loaded);
     ESP_LOGI(TAG, "[%d] loaded %d proofs from NVS", nvs_slot_, (int)proofs_.size());
     return true;
