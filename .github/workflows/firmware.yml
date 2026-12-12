@@ -59,7 +59,7 @@ jobs:
       - name: Test wallet and crypto with sanitizers
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends clang libssl-dev libcjson-dev
+          apt-get install -y --no-install-recommends clang libclang-rt-18-dev libssl-dev libcjson-dev
           python tools/run_wallet_host.py --prefix /usr --output /tmp/nucula-wallet-tests
           python tools/run_crypto_host.py --prefix /usr --only nutroot --output /tmp/nucula-nutroot-tests
           python tools/run_crypto_host.py --prefix /usr --only legacy --output /tmp/nucula-legacy-tests
