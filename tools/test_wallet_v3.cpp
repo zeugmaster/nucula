@@ -53,10 +53,10 @@ static Keyset mint_keyset;
 static MintQuote mint_quote;
 static std::map<int,unsigned> mint_scalars={{1,7},{2,13},{4,29},{8,71}};
 static secp256k1_context* ctx;
-static bool bad_signature=false,drop_reply=false,fail_after_reply=false;
+static bool bad_signature=false,drop_reply=false,fail_after_reply=false,malformed_keys=false;
 static std::map<std::string,BlindSignature> restorable;
 static std::string paid_melt;
-static unsigned posts=0;
+static unsigned posts=0,key_fetches=0;
 static std::set<std::string> spent;
 static std::vector<BlindSignature> issue(const std::vector<BlindedMessage>& outputs,bool change=false) {
     std::vector<BlindSignature> signatures;
@@ -100,6 +100,7 @@ static void verify_request(const std::vector<Proof>& inputs,const std::vector<Bl
     for(const auto& p:inputs)assert(spent.insert(p.secret).second);
 }
 static esp_err_t reply(http_response_t* r,const std::string& body) {r->status=200;r->body=strdup(body.c_str());r->body_len=body.size();return ESP_OK;}
+extern "C" void http_close_all() {}
 extern "C" void http_response_free(http_response_t* r){free(r->body);r->body=nullptr;}
 extern "C" esp_err_t http_get(const char* url,http_response_t* r) {
     std::string path=url;
@@ -107,9 +108,12 @@ extern "C" esp_err_t http_get(const char* url,http_response_t* r) {
     if(path.find("/v1/mint/quote/")!=std::string::npos) {
         cJSON* j=to_json(mint_quote);return reply(r,json(j));
     }
-    if(path.find("/v1/info")!=std::string::npos)return reply(r,R"({"name":"test","nuts":{}})");
+    if(path.find("/v1/info")!=std::string::npos)return reply(r,R"({"name":"test","pubkey":"0338596797cef0627f653cd6568387361b00314add55d9f1ea9c94f46ae421e3da","nuts":{"4":{"methods":[{"method":"bolt11","unit":"sat"}]},"5":{"methods":[{"method":"bolt11","unit":"sat"}]}}})");
     if(path.find("/v1/keys")!=std::string::npos) {
-        cJSON* j=cJSON_CreateObject();cJSON* a=cJSON_AddArrayToObject(j,"keysets");cJSON_AddItemToArray(a,to_json(mint_keyset));return reply(r,json(j));
+        if(path.compare(path.size()-8,8,"/v1/keys")==0)key_fetches++;
+        cJSON* j=cJSON_CreateObject();cJSON* a=cJSON_AddArrayToObject(j,"keysets");cJSON_AddItemToArray(a,to_json(mint_keyset));
+        if(malformed_keys&&path.compare(path.size()-8,8,"/v1/keys")==0)cJSON_AddItemToArray(a,cJSON_CreateObject());
+        return reply(r,json(j));
     }
     assert(false);return ESP_FAIL;
 }
@@ -198,6 +202,9 @@ int main() {
     allocation_test(large_keyset);
     unsigned char seed[64]={1};assert(Wallet::save_seed(seed,"test mnemonic"));
     Wallet wallet("https://mint.test",ctx,0);assert(wallet.load_keysets());
+    malformed_keys=true;Wallet invalid_keys("https://mint.test",ctx,2);
+    assert(!invalid_keys.load_keysets()&&!invalid_keys.keyset_for_id(mint_keyset.id));malformed_keys=false;
+    unsigned fetched=key_fetches;assert(wallet.load_keysets()&&key_fetches==fetched);
     uint64_t counter=0;assert(Wallet::load_counter(mint_keyset.id,counter)&&counter==0);
     Wallet::BlindingData generated;fail_commit=true;assert(!wallet.generate_outputs({1},mint_keyset.id,generated));fail_commit=false;
     assert(Wallet::load_counter(mint_keyset.id,counter)&&counter==0);
@@ -212,7 +219,14 @@ int main() {
     auto wrong=signatures;wrong[0].amount=2;assert(!wallet.unblind_signatures(wrong,generated,mint_keyset,checked));
     wrong=signatures;wrong[0].id="02"+std::string(64,'0');assert(!wallet.unblind_signatures(wrong,generated,mint_keyset,checked));
     wrong=signatures;wrong[0].dleq=DLEQ{"00","00",std::nullopt};assert(!wallet.unblind_signatures(wrong,generated,mint_keyset,checked));
-    MintQuote quote;assert(wallet.request_mint_quote(8,"sat","bolt11",quote));
+    MintQuote quote;
+    fail_commit=true;unsigned quote_posts=posts;
+    assert(!wallet.request_mint_quote(8,"sat","bolt11",quote)&&posts==quote_posts);fail_commit=false;
+    assert(wallet.request_mint_quote(8,"sat","bolt11",quote));
+    const std::string first_lock=quote.pubkey;
+    assert(wallet.request_mint_quote(8,"sat","bolt11",quote)&&quote.pubkey!=first_lock);
+    uint64_t proof_counter=0;assert(Wallet::load_counter(mint_keyset.id,proof_counter)&&proof_counter==1);
+
     Wallet reboot("https://mint.test",ctx,0);assert(reboot.load_from_nvs());
     assert(reboot.check_mint_quote(quote.quote,"bolt11",quote));
     mint_quote.updated_at=99;assert(!reboot.check_mint_quote(quote.quote,"bolt11",quote)&&quote.updated_at==100);
@@ -251,6 +265,11 @@ int main() {
     bad=received.proofs;bad.push_back(bad[0]);assert(!recipient.verify_incoming_proofs(bad,true));
     std::vector<Proof> ours;drop_reply=true;
     assert(!recipient.receive(received,ours)&&recipient.has_pending_operation());
+    // Existing firmware's journals remain recoverable after the compact-record upgrade.
+    cJSON* old_record=cJSON_Parse(disk.at("op_1").bytes.c_str());assert(old_record);
+    assert(!cJSON_GetObjectItemCaseSensitive(old_record,"inputs"));
+    assert(cJSON_AddItemToObject(old_record,"inputs",to_json_array(received.proofs)));
+    disk["op_1"].bytes=json(old_record);
     Wallet recipient_reboot("https://mint.test",ctx,1);assert(recipient_reboot.load_from_nvs());
     assert(recipient_reboot.recover_pending_operation()&&recipient_reboot.balance()==4);
     Wallet restored("https://mint.test",ctx,1);assert(restored.load_from_nvs()&&restored.balance()==4);
@@ -263,10 +282,49 @@ int main() {
     inputs=loaded.proofs();bad_signature=true;
     assert(!loaded.swap(inputs,-1,send,change)&&loaded.has_pending_operation());bad_signature=false;
     assert(loaded.recover_pending_operation()&&loaded.balance()==4);
+    // Exercise the multi-proof receive that exhausted the board's request/journal heap.
+    Wallet::BlindingData many;
+    assert(wallet.generate_outputs(std::vector<int>(11, 1), mint_keyset.id, many));
+    Token many_token;many_token.mint="https://mint.test";many_token.unit="sat";
+    assert(wallet.unblind_signatures(issue(many.outputs), many, mint_keyset, many_token.proofs));
+    Wallet large_receive("https://mint.test",ctx,2);assert(large_receive.load_keysets());
+    assert(large_receive.receive(many_token,ours)&&large_receive.balance()==11);
+    Wallet large_reboot("https://mint.test",ctx,2);
+    assert(large_reboot.load_from_nvs()&&large_reboot.balance()==11&&!large_reboot.has_pending_operation());
+    const std::string saved_large=disk.at("proofs_2").bytes;
+    allocation_countdown=0;cJSON_Hooks hooks={failing_allocate,free};cJSON_InitHooks(&hooks);
+    assert(!large_reboot.clear_proofs());
+    cJSON_InitHooks(nullptr);allocation_countdown=-1;
+    assert(large_reboot.balance()==11&&disk.at("proofs_2").bytes==saved_large);
+    std::vector<Proof> parsed;std::vector<Keyset> parsed_keys;
+    assert(!proofs_from_json("[] trailing",parsed)&&!keysets_from_json("[] trailing",parsed_keys));
+    assert(wallet.generate_outputs(std::vector<int>(25,1),mint_keyset.id,many));
+    assert(wallet.unblind_signatures(issue(many.outputs),many,mint_keyset,many_token.proofs));
+    disk["proofs_2"].bytes=json(to_json_array(many_token.proofs));
+    Wallet large_store("https://mint.test",ctx,2);assert(large_store.load_from_nvs()&&large_store.balance()==25);
+    std::vector<Proof> one_proof{large_store.proofs().front()};
+    for(int fail_at : {0,120,600}) {
+        allocation_countdown=fail_at;cJSON_InitHooks(&hooks);
+        assert(!large_store.remove_proofs(one_proof));
+        cJSON_InitHooks(nullptr);allocation_countdown=-1;
+        assert(large_store.balance()==25);
+    }
+    assert(large_store.remove_proofs(one_proof)&&disk.at("proofs_2").bytes.size()>8192);
+    Wallet large_store_reboot("https://mint.test",ctx,2);
+    assert(large_store_reboot.load_from_nvs()&&large_store_reboot.balance()==24);
+    assert(wallet.generate_outputs({8},mint_keyset.id,many));
+    assert(wallet.unblind_signatures(issue(many.outputs),many,mint_keyset,many_token.proofs));
+    assert(large_store_reboot.receive(many_token,ours)&&large_store_reboot.balance()==32);
+    Wallet expanded_store("https://mint.test",ctx,2);
+    assert(expanded_store.load_from_nvs()&&expanded_store.proofs().size()==25&&expanded_store.balance()==32);
     disk["proofs_2"]={0,"malformed stored proofs"};
     Wallet corrupt("https://mint.test",ctx,2);corrupt.load_from_nvs();
     assert(corrupt.has_pending_operation()&&!corrupt.recover_pending_operation()&&!corrupt.clear_proofs());
     assert(disk.at("proofs_2").bytes=="malformed stored proofs");
+    const std::string old_id=mint_keyset.id;mint_keyset.input_fee_ppk=1;
+    mint_keyset.id=derive_keyset_id(mint_keyset);fetched=key_fetches;
+    assert(large_store_reboot.load_keysets()&&key_fetches==fetched+1);
+    assert(!large_store_reboot.keyset_for_id(old_id)->active&&large_store_reboot.active_keyset()->id==mint_keyset.id);
     printf("PASS: v3 quote locking, mint, NVS reload, swap, send/receive, melt/change, private-data isolation, counter failure/overflow, malformed proofs, lost responses, failed proof save, recovery (%u requests)\n",posts);
     secp256k1_context_destroy(ctx);
 }

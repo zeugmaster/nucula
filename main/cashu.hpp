@@ -194,6 +194,7 @@ struct MintMethodSetting {
 // the mint will mint/melt. Cached in RAM only, never persisted.
 struct MintInfo {
     std::string name;
+    std::string pubkey;
     std::vector<MintMethodSetting> mint_methods;  // nuts."4".methods
     std::vector<MintMethodSetting> melt_methods;  // nuts."5".methods
 };

@@ -32,7 +32,7 @@ for src in [cbor/(name+'.c') for name in ['cborencoder','cborencoder_close_conta
     obj = work/(src.stem+'.o')
     subprocess.run(common+['-c', str(src), '-o', str(obj)], check=True)
     objects.append(obj)
-cpp = ['wallet','wallet_recovery','nutroot_wallet','cashu_json','cashu_cbor','keyset','base64url','nut10','unit']
+cpp = ['wallet','wallet_identity','wallet_nvs','wallet_keysets','wallet_blind','wallet_flows','wallet_recovery','nutroot_wallet','cashu_json','cashu_cbor','keyset','base64url','nut10','unit']
 command = ['clang++']+common[1:]+['-std=c++17']
 command += [str(root/'main'/(name+'.cpp')) for name in cpp]
 command += [str(root/'tools/test_wallet_v3.cpp')]+[str(x) for x in objects]

@@ -579,14 +579,26 @@ static int tx_digest(const nutroot_tx_t *tx, unsigned char digest[32], int legac
     mbedtls_sha256_init(&sha);
     int ok = mbedtls_sha256_starts(&sha, 0) == 0 &&
              (!legacy || sha_update(&sha, (const unsigned char *)TX_TAG, strlen(TX_TAG)));
-    for (size_t i = 0; ok && i < tx->n_proof_inputs; i++)
-        ok = sha_proof_input(&sha, &tx->proof_inputs[i], legacy);
-    for (size_t i = 0; ok && i < tx->n_mint_quote_inputs; i++)
+    for (size_t i = 0; ok && i < tx->n_proof_inputs; i++) {
+        const nutroot_input_t *in = &tx->proof_inputs[i];
+        ok = sha_proof_input(&sha, in, legacy);
+        for (size_t j = 0; ok && !legacy && j < i; j++)
+            if (in->Y_len == tx->proof_inputs[j].Y_len &&
+                !memcmp(in->Y, tx->proof_inputs[j].Y, in->Y_len)) ok = 0;
+    }
+    for (size_t i = 0; ok && i < tx->n_mint_quote_inputs; i++) {
         ok = sha_quote(&sha, &tx->mint_quote_inputs[i], 1, legacy);
+        for (size_t j = 0; ok && !legacy && j < i; j++)
+            if (!strcmp(tx->mint_quote_inputs[i].quote_id, tx->mint_quote_inputs[j].quote_id)) ok = 0;
+    }
     for (size_t i = 0; ok && i < tx->n_blinded_outputs; i++) {
         const nutroot_output_t *o = &tx->blinded_outputs[i];
         if (!o->keyset_id || !o->keyset_id_len || !o->B_ ||
             o->keyset_id_len > 0xffff || o->B_len > 0xffff) { ok = 0; break; }
+        for (size_t j = 0; ok && !legacy && j < i; j++)
+            if (o->B_len == tx->blinded_outputs[j].B_len &&
+                !memcmp(o->B_, tx->blinded_outputs[j].B_, o->B_len)) ok = 0;
+        if (!ok) break;
         unsigned char hash[32];
         const unsigned char *point = o->B_; size_t point_len = o->B_len;
         if (!legacy) {
@@ -600,8 +612,11 @@ static int tx_digest(const nutroot_tx_t *tx, unsigned char digest[32], int legac
         ok = sha_update(&sha, hdr, 3) && sha_amount(&sha, o->amount) &&
              sha_tlv(&sha, 2, o->keyset_id, o->keyset_id_len) && sha_tlv(&sha, 3, point, point_len);
     }
-    for (size_t i = 0; ok && i < tx->n_melt_quote_outputs; i++)
+    for (size_t i = 0; ok && i < tx->n_melt_quote_outputs; i++) {
         ok = sha_quote(&sha, &tx->melt_quote_outputs[i], 0, legacy);
+        for (size_t j = 0; ok && !legacy && j < i; j++)
+            if (!strcmp(tx->melt_quote_outputs[i].quote_id, tx->melt_quote_outputs[j].quote_id)) ok = 0;
+    }
     ok = ok && mbedtls_sha256_finish(&sha, digest) == 0;
     mbedtls_sha256_free(&sha);
     return ok;
@@ -873,11 +888,26 @@ static int verify_script_path(const secp256k1_context *ctx,
     int n_sigs = cJSON_GetArraySize(sigs);
     if (n_sigs > parsed.num_keys) goto out;
     if (!legacy) {
-        unsigned char decoded[64];
-        for (int i = 0; i < n_sigs; i++) {
-            const cJSON *entry = cJSON_GetArrayItem(sigs, i);
-            if (!cJSON_IsString(entry) || !hex_to_bytes(entry->valuestring, decoded, 64)) goto out;
+        if (n_sigs < parsed.n) goto out;
+        const cJSON *entry = sigs->child;
+        unsigned char signature[64];
+        int key_index = 0;
+        for (; entry; entry = entry->next) {
+            if (!cJSON_IsString(entry) || !hex_to_bytes(entry->valuestring, signature, 64)) goto out;
+            int matched = 0;
+            while (key_index < parsed.num_keys && !matched) {
+                secp256k1_xonly_pubkey key;
+                if (retained) key = retained[key_index];
+                else if (!secp256k1_xonly_pubkey_parse(ctx, &key, parsed.keys + 33*key_index + 1)) goto out;
+                key_index++;
+                nutroot_stat_sig_verifies++;
+                matched = secp256k1_schnorrsig_verify(ctx, signature, digest, 32, &key);
+                maybe_yield();
+            }
+            if (!matched) goto out;
         }
+        ok = 1;
+        goto out;
     }
     if (optimization_flags & 1) {
         ok = satisfy_threshold(ctx, &parsed, sigs, digest, retained);
@@ -934,7 +964,7 @@ static int witness_members_valid(const cJSON *witness)
     if (!cJSON_IsObject(witness)) return 0;
     const cJSON *field;
     cJSON_ArrayForEach(field, witness) {
-        if (!field->string || (strcmp(field->string, "signatures") && strcmp(field->string, "leaf") &&
+        if (cJSON_IsNull(field) || !field->string || (strcmp(field->string, "signatures") && strcmp(field->string, "leaf") &&
             strcmp(field->string, "control") && strcmp(field->string, "preimage"))) return 0;
         for (const cJSON *prev = witness->child; prev != field; prev = prev->next)
             if (!strcmp(prev->string, field->string)) return 0;

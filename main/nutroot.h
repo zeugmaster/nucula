@@ -16,8 +16,8 @@ extern "C" {
  * digest, key-path (one signature by P's key) or script-path (reveal one
  * leaf, its merkle path, and enough signatures to satisfy it).
  *
- * Current rules are pinned to cashubtc/nuts#443, head b6c07bdc198f
- * (2026-11-26): per-input and script digests, 512-byte leaf bodies,
+ * Current rules are pinned to cashubtc/nuts main, be719fba0d1d
+ * (2026-12-12): per-input and script digests, 512-byte leaf bodies,
  * eight leaves, and optional advertised leaf types. Historical transcript
  * entry points exist only for reproducing the original benchmark.
  *

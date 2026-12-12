@@ -7,10 +7,11 @@
 extern "C" {
 #endif
 /* Current NUT-13 v3 framing. Contexts contain seed-derived state and must be
- * cleared. Each context belongs to one full v3 keyset ID. */
+ * cleared. Scope is a full v3 keyset ID (types 0–3) or mint identity (type 4). */
 typedef struct {
     mbedtls_sha256_context prefix, outer;
     int valid;
+    unsigned char scope_prefix;
 } nutroot_kdf_t;
 int nutroot_kdf_init(nutroot_kdf_t *kdf,const unsigned char *seed,size_t seed_len,
                       const unsigned char *keyset_id,size_t keyset_len);

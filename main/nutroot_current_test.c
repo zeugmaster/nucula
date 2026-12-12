@@ -1,5 +1,5 @@
-/* PR #443 b6c07bdc198ff95461bda3f5cb9483c34861efaa (2026-11-26).
- * Expected values copied from upstream tests/00, 10 and 13-tests.md. */
+/* Cashu NUTs be719fba0d1d687a9dbe64e4ef8d56774b04f899 (2026-12-12).
+ * Expected values copied from upstream NUT-00/10/13/28 fixtures. */
 #include "nutroot_current_test.h"
 #include "nutroot.h"
 #include "nutroot_prepare.h"
@@ -59,6 +59,10 @@ int nutroot_current_run_tests(const secp256k1_context *ctx) {
     CHECK(nutroot_input_digest(txhash,&inputs[1],digest)&&equal_hex(digest,32,"681a5a9f1881a685e5e8fb0d33dabd7c8987bf78a1e9424bb4535d124dfe6877"));
     inputs[1].witness="{\"signatures\":[\"f608bb156579e85c5788de9e7d89e10a0aeb39ba6983bc352583406cd8eab1743cdb1eb0b7fb31f2679a2f0c4138b72cfbc92888d409af26c4109016a378a74a\"]}";
     CHECK(nutroot_verify_transaction(ctx,&tx,2000000000));
+    const unsigned char *saved_y=inputs[1].Y;
+    inputs[1].Y=inputs[0].Y;CHECK(!nutroot_tx_digest(&tx,txhash));inputs[1].Y=saved_y;
+    const unsigned char *saved_b=outputs[1].B_;
+    outputs[1].B_=outputs[0].B_;CHECK(!nutroot_tx_digest(&tx,txhash));outputs[1].B_=saved_b;
     const char *saved=inputs[1].witness; inputs[1].witness=inputs[0].witness;
     CHECK(!nutroot_verify_transaction(ctx,&tx,2000000000)); inputs[1].witness=saved;
     unsigned char prefix=secrets[0][0];secrets[0][0]=4;
@@ -71,6 +75,10 @@ int nutroot_current_run_tests(const secp256k1_context *ctx) {
     tx.n_proof_inputs=0;tx.mint_quote_inputs=&mint;tx.n_mint_quote_inputs=1;tx.n_blinded_outputs=1;outputs[0].amount=8;
     CHECK(nutroot_tx_digest(&tx,txhash)&&equal_hex(txhash,32,"37e64e944b7580653f44cfa06b416fac9a548d5bbf372e6545c9c982e5a3a70f"));
     CHECK(nutroot_quote_input_digest(txhash,&mint,digest)&&equal_hex(digest,32,"b8218d99fe1d3138c16230ed0b119a8ea8a17975131fedd9b7459f2af9aa483a"));
+    nutroot_quote_t repeated_quotes[2]={mint,mint};
+    tx.mint_quote_inputs=repeated_quotes;tx.n_mint_quote_inputs=2;
+    CHECK(!nutroot_tx_digest(&tx,txhash));tx.mint_quote_inputs=&mint;tx.n_mint_quote_inputs=1;
+
     mint.amount=4;mint.issued=3;mint.quote_id="quote-mint-0004";outputs[0].amount=4;
     CHECK(nutroot_tx_digest(&tx,txhash)&&equal_hex(txhash,32,"90d943e1f02938e5d50a7ead9f04ec1a633bc207bf7976f54569632db62d8d4d"));
     CHECK(nutroot_quote_input_digest(txhash,&mint,digest)&&equal_hex(digest,32,"7754960e452ae522213f1112c6eb5946b0bac278b0a307e38927d59531ed558e"));
@@ -80,6 +88,10 @@ int nutroot_current_run_tests(const secp256k1_context *ctx) {
     nutroot_quote_t melt={.amount=8,.quote_id="quote-melt-0001"};tx.melt_quote_outputs=&melt;tx.n_melt_quote_outputs=1;
     CHECK(nutroot_tx_digest(&tx,txhash)&&equal_hex(txhash,32,"f2fd9eaf27d572e47d776bd09856f760b3bb18338a9b497bee18b5ebec804048"));
     CHECK(nutroot_input_digest(txhash,&inputs[0],digest)&&equal_hex(digest,32,"e5bde063cdeb9187aafc8e521a63c3463188836ff8e1c6575e60c5a045f620b6"));
+    repeated_quotes[0]=repeated_quotes[1]=melt;
+    tx.melt_quote_outputs=repeated_quotes;tx.n_melt_quote_outputs=2;
+    CHECK(!nutroot_tx_digest(&tx,txhash));tx.melt_quote_outputs=&melt;tx.n_melt_quote_outputs=1;
+
     melt.quote_id="quote-melt-0002";outputs[0].amount=outputs[1].amount=0;tx.n_blinded_outputs=2;
     CHECK(nutroot_tx_digest(&tx,txhash)&&equal_hex(txhash,32,"6649c7b016115b0d7f94fecef9af59ed616a32bb3e9f0313222427d29d087b80"));
     inputs[0].witness="{\"signatures\":[\"8129d244fa8d370a70c511f934788f2327f35739b8a60dac4545f190882a72774a947323ef6399d3e5e16e8687810549c19dcaab054f700caf05cbcd2e9c457b\"]}";CHECK(nutroot_verify_transaction(ctx,&tx,2000000000));
@@ -107,6 +119,25 @@ int nutroot_current_run_tests(const secp256k1_context *ctx) {
     CHECK(hex_to_bytes("000408002064451ff981aa92887b070762e97302df00a0ab97a853c323394b0a9cfaf46fae",leaf,37)&&nutroot_leaf_parse(ctx,leaf,37,&parsed)&&parsed.type==NUTROOT_LEAF_COMMIT);
     CHECK(hex_to_bytes("00040200010108002064451ff981aa92887b070762e97302df00a0ab97a853c323394b0a9cfaf46fae",leaf,41)&&!nutroot_leaf_parse(ctx,leaf,41,&parsed));
     unsigned char hashes[9*32]={0};CHECK(!nutroot_merkle_root(hashes,9,root));CHECK(!nutroot_root_from_path(hashes,hashes,4,root));
+    /* NUT-10 ordered signatures: every entry must verify, even after n. */
+    static const struct { const char *leaf, *signatures; int valid; } ordered[] = {
+        {"00010200010204004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"828e384961cb05a019d18a9b0512e7ca83aa2c243d42f91ed674073a3712433c6c5a2c2a3618a24f6d819b81ce3a78403a21fd0f0f8664487ef06cf98ef45275\",\"f1c05e1cebb17b327f4905626a2226831346c2e1d18150c6d561e2f11f34112fcc4c880e39c545e36408c60fc0a792d6ff2dacfd7ea52bd14b805e459cb835de\"]",1},
+        {"00010200010204004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"f1c05e1cebb17b327f4905626a2226831346c2e1d18150c6d561e2f11f34112fcc4c880e39c545e36408c60fc0a792d6ff2dacfd7ea52bd14b805e459cb835de\",\"828e384961cb05a019d18a9b0512e7ca83aa2c243d42f91ed674073a3712433c6c5a2c2a3618a24f6d819b81ce3a78403a21fd0f0f8664487ef06cf98ef45275\"]",0},
+        {"00010200010204004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"828e384961cb05a019d18a9b0512e7ca83aa2c243d42f91ed674073a3712433c6c5a2c2a3618a24f6d819b81ce3a78403a21fd0f0f8664487ef06cf98ef45275\",\"828e384961cb05a019d18a9b0512e7ca83aa2c243d42f91ed674073a3712433c6c5a2c2a3618a24f6d819b81ce3a78403a21fd0f0f8664487ef06cf98ef45275\"]",0},
+        {"00010200010104004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"5c8e2a2f05a0bb83ac4e5b0e1843c075be39796ef923728905e60616b48905c0364da419e21264de404280cfed6c384988471e31455fa69a81deef7259454708\"]",1},
+        {"00010200010104004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"275ccc36ed6153101160d0f6d647020af531268d4911bb46a11b9ee7d45d11f2090840fd206b78476b7f82a757372fef6d4e764cf69b63e261f8c9031e176e4b\"]",1},
+        {"00010200010104004202f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f902e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13","[\"5c8e2a2f05a0bb83ac4e5b0e1843c075be39796ef923728905e60616b48905c0364da419e21264de404280cfed6c384988471e31455fa69a81deef7259454708\",\"f1c05e1cebb17b327f4905626a2226831346c2e1d18150c6d561e2f11f34112fcc4c880e39c545e36408c60fc0a792d6ff2dacfd7ea52bd14b805e459cb835de\"]",0},
+    };
+    unsigned char internal[33];
+    CHECK(hex_to_bytes("02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",internal,33));
+    for (size_t i=0;i<sizeof(ordered)/sizeof(ordered[0]);i++) {
+        size_t length=strlen(ordered[i].leaf)/2;
+        CHECK(hex_to_bytes(ordered[i].leaf,leaf,length)&&nutroot_leaf_hash(leaf,length,lh)&&
+              nutroot_tweak_pubkey(ctx,internal,lh,point));
+        char witness[1600];
+        snprintf(witness,sizeof(witness),"{\"leaf\":\"%s\",\"control\":{\"K\":\"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9\",\"path\":[]},\"signatures\":%s}",ordered[i].leaf,ordered[i].signatures);
+        CHECK(nutroot_verify_witness(ctx,point,input_digest,witness,2000000000)==ordered[i].valid);
+    }
     /* Raw x-coordinate ECDH and NUT-28 slot derivation. */
     unsigned char e[32],p[32],E[33],P[33],zx[32],other[32],r[32];
     CHECK(hex_to_bytes("1cedb9df0c6872188b560ace9e35fd55c2532d53e19ae65b46159073886482ca",e,32));
@@ -136,8 +167,15 @@ int nutroot_current_run_tests(const secp256k1_context *ctx) {
     CHECK(nutroot_kdf_derive(&kdf,0,2,0,p)&&equal_hex(p,32,"c4b697b346799e55a80ba7a0b6f7670a7f62a985c97de685dc693e87dc6d137a"));
     CHECK(nutroot_kdf_derive(&kdf,0,3,2,p)&&equal_hex(p,32,"520f39607492fad03cf0b2c44929680ef3b0955adf20a9b2d9b64b18bffaeaa4"));
     CHECK(nutroot_kdf_derive(&kdf,UINT64_MAX,0,0,p)&&nutroot_kdf_derive(&kdf,UINT32_MAX,0,0,r)&&memcmp(p,r,32));
-    CHECK(!nutroot_kdf_derive(&kdf,0,4,0,p));
+    CHECK(!nutroot_kdf_derive(&kdf,0,5,0,p));
     nutroot_kdf_clear(&kdf);CHECK(!nutroot_kdf_derive(&kdf,0,0,0,p));
+    unsigned char mint_identity[33];
+    CHECK(hex_to_bytes("0338596797cef0627f653cd6568387361b00314add55d9f1ea9c94f46ae421e3da",mint_identity,33));
+    CHECK(nutroot_kdf_init(&kdf,seed,64,mint_identity,33));
+    CHECK(nutroot_kdf_derive(&kdf,0,4,0,p)&&equal_hex(p,32,"8140af6b627ddf38f9148c7266dca12d396de9266859648df699727c5b205a99"));
+    CHECK(nutroot_kdf_derive(&kdf,1,4,0,p)&&equal_hex(p,32,"5980da641d9391abed79f528dbea0b85a61cff419bc93bce744d105779413b7a"));
+    CHECK(!nutroot_kdf_derive(&kdf,0,0,0,p)&&!nutroot_kdf_derive(&kdf,0,4,1,p));
+    nutroot_kdf_clear(&kdf);
     memset(p,0,32);p[31]=7;CHECK(nutroot_nums_key(ctx,p,P));
     CHECK(equal_hex(P,33,"028edfebd6fdea3e1d89359af20868a2e76315b36cdb1a79de497a1757ca7bd407"));
     CHECK(nutroot_nums_verify(ctx,p,P));p[31]=8;CHECK(!nutroot_nums_verify(ctx,p,P));p[31]=0;CHECK(!nutroot_nums_key(ctx,p,P));
@@ -252,7 +290,7 @@ void nutroot_current_benchmark(const secp256k1_context *ctx) {
     }
     w->tx=(nutroot_tx_t){.proof_inputs=w->inputs,.n_proof_inputs=CURRENT_N,.blinded_outputs=w->outs,.n_blinded_outputs=CURRENT_N};
     if(!ok){REPORT("FAILED: current fixture setup");goto done;}
-    REPORT("NUT-10 b6c07bdc198f; 10 distinct keys, 33B point secrets, full-width factors, fresh E per receiver-keyed output; BLS=%u Nutroot=%u",cashu_bls_options(),nutroot_optimizations());
+    REPORT("NUT-10 be719fba0d1d; 10 distinct keys, 33B point secrets, full-width factors, fresh E per receiver-keyed output; BLS=%u Nutroot=%u",cashu_bls_options(),nutroot_optimizations());
     cashu_bls_clear_key_cache();
     TIMED("BLS verify cold n=10",1,ok&=cashu_suite_bls.verify_proofs(NULL,CURRENT_N,w->Ks,w->C,w->secrets,w->lengths));
     TIMED("BLS verify warm n=10",4,ok&=cashu_suite_bls.verify_proofs(NULL,CURRENT_N,w->Ks,w->C,w->secrets,w->lengths));

@@ -8,22 +8,21 @@ namespace cashu {
 
 bool json_unique_members(const cJSON* value);
 
-// Serialize model to cJSON object. Caller owns the returned pointer
-// and must free it with cJSON_Delete().
-cJSON* to_json(const DLEQ& v);
-cJSON* to_json(const BlindedMessage& v);
+// Serialize a model. Caller owns the result and frees it with cJSON_Delete.
 cJSON* to_json(const BlindSignature& v);
-cJSON* to_json(const Proof& v);
-cJSON* to_json(const Keyset& v);
 cJSON* to_json(const KeysetInfo& v);
-cJSON* to_json(const SwapRequest& v);
 cJSON* to_json(const SwapResponse& v);
 cJSON* to_json(const MintQuote& v);
-cJSON* to_json(const MintRequest& v);
 cJSON* to_json(const MintResponse& v);
 cJSON* to_json(const MeltQuote& v);
-cJSON* to_json(const MeltRequest& v);
 cJSON* to_json(const Token& v);
+cJSON* to_json(const DLEQ& v);
+cJSON* to_json(const BlindedMessage& v);
+cJSON* to_json(const Proof& v);
+cJSON* to_json(const Keyset& v);
+cJSON* to_json(const SwapRequest& v);
+cJSON* to_json(const MintRequest& v);
+cJSON* to_json(const MeltRequest& v);
 
 // Deserialize model from cJSON object. Returns false if required
 // fields are missing or have wrong types.
@@ -73,9 +72,9 @@ std::string serialize(const T& v) {
     cJSON* j = to_json(v);
     if (!j) return "";
     char* str = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
     std::string result(str ? str : "");
     if (str) cJSON_free(str);
-    cJSON_Delete(j);
     return result;
 }
 
@@ -100,13 +99,14 @@ bool from_json_mint_info(const cJSON* j, MintInfo& out);
 // PR#382 accounting responses, melt without fee_reserve).
 bool cashu_json_run_tests();
 
-// Blob serialization for NVS persistence
-std::string proofs_to_json(const std::vector<Proof>& proofs);
+// Serialize persisted proofs; caller frees with cJSON_free. Null means allocation failure.
+char* proofs_to_json(const std::vector<const Proof*>& proofs);
+// Parse persisted NVS blobs.
 bool proofs_from_json(const char* json_str, std::vector<Proof>& out);
-std::string keysets_to_json(const std::vector<Keyset>& keysets);
 bool keysets_from_json(const char* json_str, std::vector<Keyset>& out);
 
-// V3 token serialization: Token <-> "cashuA..." string
+// V3 token parsing: "cashuA..." string -> Token (receive-only; the wallet
+// never emits V3 tokens)
 std::string serialize_token_v3(const Token& token);
 bool deserialize_token_v3(const char* token_str, Token& out);
 

@@ -44,7 +44,7 @@ static void cmd_web(const char *arg)
     const cJSON *op = cJSON_GetObjectItemCaseSensitive(request, "op");
     if (!cJSON_IsString(id) || strlen(id->valuestring) > 48 || !cJSON_IsString(op)) {
         cJSON_Delete(request);
-        nucula_console_write("\r\n@NUCULA {\"ok\":false,\"error\":\"invalid_request\"}\r\n");
+        console_print("\r\n@NUCULA {\"ok\":false,\"error\":\"invalid_request\"}\r\n");
         return;
     }
     cJSON *response = cJSON_CreateObject();
@@ -58,7 +58,7 @@ static void cmd_web(const char *arg)
         cJSON_AddBoolToObject(response, "ok", true);
         cJSON_AddNumberToObject(response, "protocol", 1);
         cJSON_AddStringToObject(response, "board", "nucula-v2");
-        cJSON_AddStringToObject(response, "storage_schema", "nucula-nvs-v1");
+        cJSON_AddStringToObject(response, "storage_schema", "nucula-nvs-v2");
         cJSON_AddStringToObject(response, "version", esp_app_get_description()->version);
         cJSON_AddBoolToObject(response, "storage_ready", s_storage_ready);
         cJSON_AddBoolToObject(response, "configured", wifi_setup_configured());
@@ -85,9 +85,9 @@ static void cmd_web(const char *arg)
     }
     char *json = cJSON_PrintUnformatted(response);
     if (json) {
-        nucula_console_write("\r\n@NUCULA ");
-        nucula_console_write(json);
-        nucula_console_write("\r\n");
+        console_print("\r\n@NUCULA ");
+        console_print(json);
+        console_print("\r\n");
         free(json);
     }
     cJSON_Delete(response);

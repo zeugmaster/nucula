@@ -38,15 +38,15 @@ int main(void) {
         cJSON *w=cJSON_CreateObject(),*ctl=cJSON_AddObjectToObject(w,"control"),*sigs=cJSON_AddArrayToObject(w,"signatures");
         cJSON_AddStringToObject(w,"leaf",lh);cJSON_AddStringToObject(ctl,"K",kh);cJSON_AddArrayToObject(ctl,"path");
         unsigned count=trial%5==0?m:random_word()%(m+2);
-        unsigned mask=0;int malformed=0;
+        unsigned mask=0;int malformed=0,last_index=-1;
         for(unsigned i=0;i<count;i++) {
             unsigned idx=trial%5==0?i%m:random_word()%m;
             unsigned kind=trial%5==0?0:random_word()%16;
-            if(kind<11) { cJSON_AddItemToArray(sigs,cJSON_CreateString(signatures[idx]));mask|=1u<<idx; }
+            if(kind<11) { cJSON_AddItemToArray(sigs,cJSON_CreateString(signatures[idx]));mask|=1u<<idx;if((int)idx<=last_index)malformed=1;last_index=(int)idx; }
             else if(kind==11) { cJSON_AddItemToArray(sigs,cJSON_CreateNumber(42));malformed=1; }
             else if(kind==12) { cJSON_AddItemToArray(sigs,cJSON_CreateString("a123"));malformed=1; }
             else if(kind==13) { char bad[129];memcpy(bad,signatures[idx],129);bad[17]='z';malformed=1;cJSON_AddItemToArray(sigs,cJSON_CreateString(bad)); }
-            else { char bad[129];memcpy(bad,signatures[idx],129);bad[64]=bad[64]=='a'?'b':'a';cJSON_AddItemToArray(sigs,cJSON_CreateString(bad)); }
+            else { malformed=1;char bad[129];memcpy(bad,signatures[idx],129);bad[64]=bad[64]=='a'?'b':'a';cJSON_AddItemToArray(sigs,cJSON_CreateString(bad)); }
         }
         input.witness=cJSON_PrintUnformatted(w);cJSON_Delete(w);
         int expected=!malformed&&count<=m&&__builtin_popcount(mask)>=n;
@@ -77,8 +77,8 @@ int main(void) {
         if(n){commitments[33*n-1]^=1;if(nutroot_verify_commitments(ctx,n,commitments,internals,roots))return 6;commitments[33*n-1]^=1;}
     }
     puts("PASS: commitment API valid/tampered n=0,1,2,3,10,32,33,64");
-    nutroot_input_t many[64];char witnesses[64][160];
-    for(size_t i=0;i<64;i++){many[i]=input;many[i].amount=i+1;many[i].witness=witnesses[i];}
+    nutroot_input_t many[64];char witnesses[64][160];unsigned char many_y[64][48];
+    for(size_t i=0;i<64;i++){many[i]=input;many[i].amount=i+1;memcpy(many_y[i],c,48);many_y[i][47]=(unsigned char)i;many[i].Y=many_y[i];many[i].witness=witnesses[i];}
     nutroot_tx_t large=tx;large.proof_inputs=many;large.n_proof_inputs=64;
     secret(15,sk);
     if(!nutroot_tweak_seckey(ctx,sk,root)||!nutroot_tx_digest(&large,transaction))return 8;

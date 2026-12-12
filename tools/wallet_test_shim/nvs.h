@@ -18,3 +18,5 @@ esp_err_t nvs_set_u8(nvs_handle_t, const char*, uint8_t);
 esp_err_t nvs_get_u32(nvs_handle_t, const char*, uint32_t*);
 esp_err_t nvs_get_u64(nvs_handle_t, const char*, uint64_t*);
 esp_err_t nvs_set_u64(nvs_handle_t, const char*, uint64_t);
+
+typedef int nvs_open_mode_t;

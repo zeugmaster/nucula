@@ -924,7 +924,6 @@ static int bls_derive_r(const unsigned char *seed, size_t seed_len,
 { return bls_derive_scalar(seed,seed_len,keyset_id,counter,1,r_out); }
 
 const cashu_suite_t cashu_suite_bls = {
-    .version_byte = 0x02,
     .name = "bls12_381",
     .point_len = G1_LEN,    /* compressed G1: Y, B_, C_, C */
     .mint_key_len = G2_LEN, /* compressed G2: mint keys K  */

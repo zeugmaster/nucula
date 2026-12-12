@@ -43,15 +43,13 @@ bool Wallet::clear_operation() {
 }
 
 bool Wallet::begin_operation(const std::string& path,const std::string& body,
-                             const std::vector<Proof>& inputs,const BlindingData& blinding) {
+                             const BlindingData& blinding) {
     if(has_pending_operation()||blinding.outputs.size()!=blinding.secrets.size()||
        blinding.outputs.size()!=blinding.blinding_factors.size()||
        blinding.outputs.size()!=blinding.spend_info.size())return false;
     Json j(cJSON_CreateObject(),cJSON_Delete);
     if(!j||!cJSON_AddStringToObject(j.get(),"path",path.c_str())||
        !cJSON_AddStringToObject(j.get(),"request",body.c_str()))return false;
-    cJSON* in=to_json_array(inputs);
-    if(!in||!cJSON_AddItemToObject(j.get(),"inputs",in)){cJSON_Delete(in);return false;}
     cJSON* out=cJSON_AddArrayToObject(j.get(),"outputs");if(!out)return false;
     for(size_t i=0;i<blinding.outputs.size();i++) {
         Json item(to_json(blinding.outputs[i]),cJSON_Delete);
@@ -62,6 +60,7 @@ bool Wallet::begin_operation(const std::string& path,const std::string& body,
         item.release();
     }
     char* text=cJSON_PrintUnformatted(j.get());if(!text)return false;
+    j.reset();
     nvs_handle_t h;esp_err_t err=nvs_open("wallet",NVS_READWRITE,&h);
     if(err==ESP_OK){
         auto key=operation_key(nvs_slot_);err=nvs_set_blob(h,key.c_str(),text,strlen(text));
@@ -72,16 +71,26 @@ bool Wallet::begin_operation(const std::string& path,const std::string& body,
 }
 
 bool Wallet::finish_operation(const std::vector<Proof>& inputs,const std::vector<Proof>& outputs) {
-    auto updated=proofs_;
-    for(const auto& input:inputs)
-        updated.erase(std::remove_if(updated.begin(),updated.end(),[&](const Proof& p){return p.secret==input.secret&&p.id==input.id;}),updated.end());
+    http_close_all();
+    auto removed=[&](const Proof& proof) {
+        return std::any_of(inputs.begin(),inputs.end(),[&](const Proof& p) { return p.secret==proof.secret&&p.id==proof.id; });
+    };
+    std::vector<const Proof*> updated;
+    updated.reserve(proofs_.size()+outputs.size());
+    for(const auto& proof:proofs_)if(!removed(proof))updated.push_back(&proof);
     for(const auto& output:outputs) {
-        if(std::none_of(updated.begin(),updated.end(),[&](const Proof& p){return p.secret==output.secret&&p.id==output.id;}))
-            updated.push_back(output);
+        if(std::none_of(updated.begin(),updated.end(),[&](const Proof* p){return p->secret==output.secret&&p->id==output.id;}))
+            updated.push_back(&output);
     }
-    auto previous=std::move(proofs_);proofs_=std::move(updated);
-    if(!save_proofs()){proofs_=std::move(previous);return false;}
-    // Save first: a reboot before clearing the journal repeats an idempotent merge.
+    // Persist from references before changing RAM, avoiding a second wallet-sized proof copy.
+    if(!save_proofs(updated))return false;
+    proofs_.reserve(updated.size());
+    proofs_.erase(std::remove_if(proofs_.begin(),proofs_.end(),removed),proofs_.end());
+    for(const auto& output:outputs) {
+        if(std::none_of(proofs_.begin(),proofs_.end(),[&](const Proof& p){return p.secret==output.secret&&p.id==output.id;}))
+            proofs_.push_back(output);
+    }
+    // A reboot before clearing the journal repeats an idempotent merge.
     return clear_operation();
 }
 
@@ -89,15 +98,26 @@ bool Wallet::recover_pending_operation() {
     if(proof_storage_error_){ESP_LOGE("wallet","stored proofs are unreadable; preserve NVS and restore a backup");return false;}
     std::string saved;if(!read_operation(nvs_slot_,saved))return false;
     if(saved.empty())return true;
+    http_close_all();
     Json j(cJSON_ParseWithOpts(saved.c_str(),nullptr,true),cJSON_Delete);
     if(!j||!json_unique_members(j.get()))return false;
+    std::string().swap(saved);
     const char* path=string_field(j.get(),"path"),*body=string_field(j.get(),"request");
     if(!path||!body)return false;
     bool melt=std::string(path).compare(0,9,"/v1/melt/")==0;
     std::vector<Proof> inputs;BlindingData blinding;
     const cJSON* rows=cJSON_GetObjectItemCaseSensitive(j.get(),"outputs");
-    if(!from_json_array(cJSON_GetObjectItemCaseSensitive(j.get(),"inputs"),inputs)||
-       !from_json_array(rows,blinding.outputs))return false;
+    // Older records duplicated inputs; new records recover them from the exact request.
+    const cJSON* in=cJSON_GetObjectItemCaseSensitive(j.get(),"inputs");
+    Json request(nullptr,cJSON_Delete);
+    if(!in) {
+        request.reset(cJSON_ParseWithOpts(body,nullptr,true));
+        if(!request||!json_unique_members(request.get()))return false;
+        in=cJSON_GetObjectItemCaseSensitive(request.get(),"inputs");
+        if(!in&&std::string(path).compare(0,9,"/v1/mint/"))return false;
+    }
+    if((in&&!from_json_array(in,inputs))||!from_json_array(rows,blinding.outputs))return false;
+    request.reset();
     const cJSON* row;
     cJSON_ArrayForEach(row,rows) {
         const char* secret=string_field(row,"secret"),*r=string_field(row,"r"),*si=string_field(row,"si");
@@ -105,20 +125,25 @@ bool Wallet::recover_pending_operation() {
         blinding.secrets.emplace_back(secret);blinding.blinding_factors.emplace_back(r);
         blinding.spend_info.push_back(si?std::optional<std::string>(si):std::nullopt);
     }
+    std::string saved_path=path,saved_body=body;
+    j.reset();path=saved_path.c_str();body=saved_body.c_str();
     auto finish=[&](const std::vector<BlindSignature>& signatures,const BlindingData& data) {
         std::vector<Proof> recovered;
         if(!signatures.empty()) {
             const Keyset* ks=keyset_for_id(signatures.front().id);
             if(!ks||!unblind_signatures(signatures,data,*ks,recovered))return false;
         }
+        std::string().swap(saved_body);
+        blinding = {};
         if(!finish_operation(inputs,recovered))return false;
         ESP_LOGI("wallet","recovered interrupted operation; retry with current wallet/quote state");
         return true;
     };
     if(melt) {
         Json request(cJSON_ParseWithOpts(body,nullptr,true),cJSON_Delete);
-        const char* quote_id=string_field(request.get(),"quote");
-        if(!quote_id)return false;
+        const char* id=string_field(request.get(),"quote");
+        if(!id)return false;
+        std::string quote_id=id;request.reset();
         MeltQuote quote;
         if(check_melt_quote(quote_id,std::string(path).substr(9),quote)) {
             if(quote.state=="PENDING")return false;

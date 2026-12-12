@@ -1,4 +1,5 @@
 #include "wifi.h"
+#include "task_config.h"
 #include "http.h"
 
 #include <stdatomic.h>
@@ -201,8 +202,8 @@ esp_err_t wifi_init(void)
     /* 4096: the supervisor also runs http_close_all (TLS teardown) now, and
      * its high-water mark was already down to ~270 bytes at 2048. */
     BaseType_t ok = xTaskCreate(wifi_supervisor_task, "wifi_sup",
-                                4096, NULL,
-                                3, NULL);
+                                NUCULA_TASK_STACK_WIFI_SUP, NULL,
+                                NUCULA_TASK_PRIO_WIFI_SUP, NULL);
     if (ok != pdPASS)
         ESP_LOGE(TAG, "failed to spawn wifi_supervisor_task");
 

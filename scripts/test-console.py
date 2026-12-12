@@ -119,6 +119,7 @@ int main() {
     assert(info.find("@NUCULA ")!=std::string::npos);
     assert(info.find("\"id\":\"b\"")!=std::string::npos);
     assert(info.find("\"protocol\":1")!=std::string::npos);
+    assert(info.find("nucula-nvs-v2")!=std::string::npos);
     assert(info.find("secretpass")==std::string::npos);
     for (const auto &bad : {"00", "0d", "0a", "zz", "1"}) {
         auto reply=send(std::string("web {\"id\":\"c\",\"op\":\"wifi.set\",\"ssid_hex\":\"")+bad+"\",\"password_hex\":\"\"}\r");

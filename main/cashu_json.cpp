@@ -582,6 +582,8 @@ bool from_json_mint_info(const cJSON* j, MintInfo& out) {
     if (!cJSON_IsObject(j)) return false;
     const char* name = get_string(j, "name");
     out.name = name ? name : "";
+    const char* pubkey = get_string(j, "pubkey");
+    out.pubkey = pubkey ? pubkey : "";
     out.mint_methods.clear();
     out.melt_methods.clear();
     const cJSON* nuts = cJSON_GetObjectItemCaseSensitive(j, "nuts");
@@ -597,38 +599,53 @@ bool from_json_mint_info(const cJSON* j, MintInfo& out) {
 // Blob serialization for NVS persistence
 // ---------------------------------------------------------------------------
 
-std::string proofs_to_json(const std::vector<Proof>& proofs) {
-    cJSON* arr = to_json_array(proofs);
-    if (!arr) return "";
-    char* str = cJSON_PrintUnformatted(arr);
-    std::string result(str ? str : "");
-    if (str) cJSON_free(str);
-    cJSON_Delete(arr);
+char* proofs_to_json(const std::vector<const Proof*>& proofs) {
+    // Two passes allocate the exact blob size while retaining only one proof's JSON tree.
+    char* result = nullptr;
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t offset = 1;
+        for (size_t i = 0; i < proofs.size(); ++i) {
+            cJSON* j = proofs[i] ? to_json(*proofs[i]) : nullptr;
+            char* text = j ? cJSON_PrintUnformatted(j) : nullptr;
+            cJSON_Delete(j);
+            if (!text) {
+                ESP_LOGE(TAG,"proof serialization failed at pass %d proof %u",pass,(unsigned)i);
+                cJSON_free(result); return nullptr;
+            }
+            size_t length = strlen(text);
+            if (length > SIZE_MAX - offset - 3) {
+                cJSON_free(text); cJSON_free(result); return nullptr;
+            }
+            if (i) { if (result) result[offset] = ','; ++offset; }
+            if (result) memcpy(result + offset, text, length);
+            offset += length;
+            cJSON_free(text);
+        }
+        if (!result) {
+            result = static_cast<char*>(cJSON_malloc(offset + 2));
+            if (!result) {
+                ESP_LOGE(TAG,"proof storage buffer allocation failed (%u bytes)",(unsigned)(offset+2));
+                return nullptr;
+            }
+        } else {
+            result[0] = '['; result[offset] = ']'; result[offset + 1] = '\0';
+        }
+    }
     return result;
 }
 
 bool proofs_from_json(const char* json_str, std::vector<Proof>& out) {
-    cJSON* arr = cJSON_Parse(json_str);
+    cJSON* arr = cJSON_ParseWithOpts(json_str,nullptr,true);
     if (!arr) return false;
-    bool ok = from_json_array(arr, out);
+    bool ok = json_unique_members(arr) && from_json_array(arr, out);
     cJSON_Delete(arr);
     return ok;
 }
 
-std::string keysets_to_json(const std::vector<Keyset>& keysets) {
-    cJSON* arr = to_json_array(keysets);
-    if (!arr) return "";
-    char* str = cJSON_PrintUnformatted(arr);
-    std::string result(str ? str : "");
-    if (str) cJSON_free(str);
-    cJSON_Delete(arr);
-    return result;
-}
-
 bool keysets_from_json(const char* json_str, std::vector<Keyset>& out) {
-    cJSON* arr = cJSON_Parse(json_str);
+    cJSON* arr = cJSON_ParseWithOpts(json_str,nullptr,true);
     if (!arr) return false;
-    bool ok = from_json_array(arr, out);
+    bool ok = json_unique_members(arr) && from_json_array(arr, out);
     cJSON_Delete(arr);
     return ok;
 }
