@@ -291,7 +291,7 @@ void keypad_ui_task(void *arg)
 
         case UiState::NFC_ACTIVE: {
             if (key == '*') {
-                nfc_request_stop();
+                if (!nfc_request_stop()) break;
                 ui = UiState::IDLE;
                 ui_refresh();
                 break;
@@ -321,7 +321,7 @@ void keypad_ui_task(void *arg)
             // Terminal states: pause so the user sees the result, then return home
             if (cur == NfcState::success || cur == NfcState::error) {
                 vTaskDelay(pdMS_TO_TICKS(2000));
-                nfc_request_stop();
+                if (!nfc_request_stop()) break;
                 ui = UiState::IDLE;
                 last_nfc = NfcState::off;
                 ui_refresh();

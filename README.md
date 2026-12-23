@@ -42,6 +42,15 @@ SSD1309 display enabled and DIO flash mode. The shared I²C bus uses GPIO4/5;
 NFC IRQ/VEN use GPIO6/7; display power/reset use GPIO3/10. The keyboard may be
 absent. Preserve the existing partition table and wallet NVS when updating.
 
+The NFC task reserves its 24 KiB stack at startup. For an existing `sdkconfig`,
+match the Wi-Fi settings in `sdkconfig.defaults` before rebuilding. Set
+`CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6` and disable `CONFIG_ESP_WIFI_IRAM_OPT`
+and `CONFIG_ESP_WIFI_RX_IRAM_OPT`. This trades peak Wi-Fi throughput for RAM.
+
+With the USB console disconnected and no reader nearby, run
+`python scripts/test-nfc.py PORT` in the ESP-IDF environment on an idle Rev B.
+It starts and cancels 1 sat requests and checks that a second request is rejected.
+
 Keyset v3 supports BLS verification and NutRoot signatures for mint, receive,
 swap and melt, alongside legacy keysets. Interrupted transactions retain a
 recovery journal; `recover` retries recovery and `stickup <mint_idx>` exports

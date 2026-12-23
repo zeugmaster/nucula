@@ -18,6 +18,11 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # We only need STA mode, disable SoftAP (~30KB)
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 
+# Make room for the 24 KiB NFC stack with flash-backed Wi-Fi code and one RX buffer per BA slot.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
 # Disable IPv6 since mints are IPv4 (~20KB)
 CONFIG_LWIP_IPV6=n
 

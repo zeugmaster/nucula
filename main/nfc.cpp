@@ -29,13 +29,11 @@
 #define PAYMENT_TIMEOUT_MS 120000
 
 static nci_context_t s_nci;
-static bool s_hw_init = false;
 static std::atomic<NfcState> s_state{NfcState::off};
 static std::atomic<bool> s_stop_flag{false};
-static TaskHandle_t s_task_handle = nullptr;
-// Given by nfc_task right before it deletes itself; nfc_request_stop
-// blocks on it instead of polling s_task_handle.
-static SemaphoreHandle_t s_task_done = nullptr;
+// One slot shared by the console and keypad. NCI uses task notifications for IRQs.
+static SemaphoreHandle_t s_idle;
+static SemaphoreHandle_t s_request_ready;
 
 // -------------------------------------------------------------------------
 // Token redemption
@@ -177,18 +175,18 @@ struct NfcRequestParams {
     std::string mint_url;
 };
 
-static void nfc_task(void *arg)
-{
-    auto *params = static_cast<NfcRequestParams *>(arg);
+static NfcRequestParams s_request;
 
+static void run_request(const NfcRequestParams &params)
+{
     // Build payment request and load into NDEF layer. NUT-18: `u` MUST be
     // set when an amount is set.
     cashu::PaymentRequest req;
-    req.amount     = params->amount;
-    req.unit       = params->unit;
+    req.amount     = params.amount;
+    req.unit       = params.unit;
     req.single_use = true;
-    if (!params->mint_url.empty())
-        req.mints = std::vector<std::string>{params->mint_url};
+    if (!params.mint_url.empty())
+        req.mints = std::vector<std::string>{params.mint_url};
 
     // Offline-receive: ask the sender to lock the proofs to our P2PK pubkey
     // so we can swap them once WiFi returns. Online we skip the lock for
@@ -209,14 +207,11 @@ static void nfc_task(void *arg)
         ESP_LOGE(TAG, "payment request encode/NDEF failed");
         s_state.store(NfcState::error);
         ui_show_nfc_status("nfc error", "request too large");
-        delete params;
-        s_task_handle = nullptr;
-        xSemaphoreGive(s_task_done);
-        vTaskDelete(nullptr);
         return;
     }
 
     ndef_set_receive_callback(on_ndef_written);
+    s_state.store(NfcState::waiting);
 
     // Full radio responsiveness while a payment is in flight; restored on
     // every exit path below.
@@ -225,23 +220,23 @@ static void nfc_task(void *arg)
     // Prime the TLS connection to the expected mint while the user is
     // still tapping: the post-tap swap then reuses it.
     if (wifi_is_connected()) {
-        if (!params->mint_url.empty()) {
-            http_prewarm(params->mint_url.c_str());
-        } else {
-            wallet_store_guard guard;
+        if (!params.mint_url.empty()) {
+            http_prewarm(params.mint_url.c_str());
+        } else if (wallet_store_try_lock(0)) {
+            // A startup refresh may already be warming the connection.
             for (int i = 0; i < MAX_MINTS; i++) {
                 auto *w = wallet_store_get(i);
                 if (w) { http_prewarm(w->mint_url().c_str()); break; }
             }
+            wallet_store_unlock();
         }
     }
 
     int64_t start = esp_timer_get_time();
     char amt_str[24];
-    cashu::format_amount(amt_str, sizeof(amt_str), params->amount,
-                         params->unit.c_str());
+    cashu::format_amount(amt_str, sizeof(amt_str), params.amount,
+                         params.unit.c_str());
 
-    s_state.store(NfcState::waiting);
     ui_show_nfc_status("tap to pay", amt_str);
 
     while (!s_stop_flag.load()) {
@@ -308,7 +303,7 @@ static void nfc_task(void *arg)
                 char recv_str[32];
                 snprintf(recv_str, sizeof(recv_str), "%s", amt_str);
                 int rc = redeem_or_stash_token(s_rx.token,
-                                               params->unit.c_str(),
+                                               params.unit.c_str(),
                                                recv_str, sizeof(recv_str));
                 if (rc == 1) {
                     s_state.store(NfcState::success);
@@ -343,10 +338,19 @@ static void nfc_task(void *arg)
     wifi_set_low_latency(false);
     ndef_set_receive_callback(nullptr);
     ndef_clear_message();
-    delete params;
-    s_task_handle = nullptr;
-    xSemaphoreGive(s_task_done);
-    vTaskDelete(nullptr);
+}
+
+static void nfc_task(void *)
+{
+    for (;;) {
+        xSemaphoreTake(s_request_ready, portMAX_DELAY);
+        run_request(s_request);
+        s_request = {};
+        s_rx = {};
+        if (s_stop_flag.exchange(false))
+            s_state.store(NfcState::idle);
+        xSemaphoreGive(s_idle);
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -362,7 +366,17 @@ bool nfc_init(i2c_master_bus_handle_t bus)
     while (retries-- > 0) {
         esp_err_t err = nci_setup_cardemu(&s_nci, bus);
         if (err == ESP_OK) {
-            s_hw_init = true;
+            s_idle = xSemaphoreCreateBinary();
+            s_request_ready = xSemaphoreCreateBinary();
+            if (!s_idle || !s_request_ready ||
+                xTaskCreate(nfc_task, "nfc", NUCULA_TASK_STACK_NFC, nullptr,
+                            NUCULA_TASK_PRIO_NFC, nullptr) != pdPASS) {
+                if (s_idle) vSemaphoreDelete(s_idle);
+                if (s_request_ready) vSemaphoreDelete(s_request_ready);
+                ESP_LOGE(TAG, "insufficient memory for NFC worker");
+                return false;
+            }
+            xSemaphoreGive(s_idle);
             s_state.store(NfcState::idle);
             ESP_LOGI(TAG, "PN7160 ready");
             return true;
@@ -382,44 +396,28 @@ bool nfc_init(i2c_master_bus_handle_t bus)
 
 bool nfc_request_start(int amount, const char *unit, const char *mint_url)
 {
-    if (!s_hw_init) return false;
-    if (s_task_handle) { ESP_LOGW(TAG, "already running"); return false; }
-
-    if (!s_task_done)
-        s_task_done = xSemaphoreCreateBinary();
-    if (!s_task_done)
+    if (s_state.load() == NfcState::off || xSemaphoreTake(s_idle, 0) != pdTRUE)
         return false;
-    // Drain a give left by a task that finished on its own (success or
-    // timeout without a stop), so the next stop can't return early.
-    xSemaphoreTake(s_task_done, 0);
 
-    auto *p = new NfcRequestParams();
-    p->amount = amount;
-    p->unit = (unit && unit[0]) ? unit : cashu::Wallet::default_unit();
-    if (mint_url) p->mint_url = mint_url;
-
-    s_stop_flag.store(false);
-    s_rx.received = false;
-    s_rx.token.clear();
-    if (xTaskCreate(nfc_task, "nfc", NUCULA_TASK_STACK_NFC, p,
-                    NUCULA_TASK_PRIO_NFC, &s_task_handle) != pdPASS) {
-        delete p;
-        return false;
-    }
+    s_request.amount = amount;
+    s_request.unit = (unit && unit[0]) ? unit : cashu::Wallet::default_unit();
+    if (mint_url) s_request.mint_url = mint_url;
+    xSemaphoreGive(s_request_ready);
     return true;
 }
 
-void nfc_request_stop()
+bool nfc_request_stop()
 {
+    if (s_state.load() == NfcState::off) return true;
     s_stop_flag.store(true);
-    // The task gives s_task_done just before deleting itself; a stuck task
-    // is abandoned after 5 s as before, but the common case returns as
-    // soon as the task is actually gone instead of on a 100 ms poll grid.
-    if (s_task_handle && s_task_done &&
-        xSemaphoreTake(s_task_done, pdMS_TO_TICKS(5000)) != pdTRUE)
+    if (xSemaphoreTake(s_idle, pdMS_TO_TICKS(5000)) != pdTRUE) {
         ESP_LOGW(TAG, "nfc task did not stop within 5s");
-    s_task_handle = nullptr;
-    s_state.store(s_hw_init ? NfcState::idle : NfcState::off);
+        return false;
+    }
+    s_stop_flag.store(false);
+    s_state.store(NfcState::idle);
+    xSemaphoreGive(s_idle);
+    return true;
 }
 
 NfcState nfc_state() { return s_state.load(); }

@@ -176,6 +176,10 @@ extern "C" void app_main(void)
     // from other tasks never hit the lazy NVS load.
     cashu::Wallet::default_unit();
 
+    // Reserve the NFC stack before keyset downloads fragment RAM and before USB requests.
+    if (!nfc_init(i2c_bus_get()))
+        ESP_LOGW(TAG, "PN7160 init failed, NFC disabled");
+
     console_start();
     // Reserve the recovery task's stack before HTTP/keyset allocations fragment the heap.
     if (xTaskCreate(wifi_drain_task, "wifi_drain", NUCULA_TASK_STACK_WIFI_DRAIN,
@@ -200,8 +204,6 @@ extern "C" void app_main(void)
                     NULL, NUCULA_TASK_PRIO_KEYPAD_UI, NULL);
     }
 
-    if (!nfc_init(i2c_bus_get()))
-        ESP_LOGW(TAG, "PN7160 init failed, NFC disabled");
-
-    ui_refresh();
+    if (nfc_state() == NfcState::idle || nfc_state() == NfcState::off)
+        ui_refresh();
 }

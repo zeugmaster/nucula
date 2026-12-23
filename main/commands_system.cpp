@@ -55,13 +55,17 @@ static void cmd_nfc(const char *arg)
             ? cashu::Wallet::default_unit() : opts.unit;
         char amt[48];
         cashu::format_amount(amt, sizeof(amt), amount, unit.c_str());
-        console_printf("requesting %s via NFC...\r\n", amt);
-        if (!nfc_request_start(amount, unit.c_str(), nullptr))
-            console_print("error: failed to start\r\n");
+        if (nfc_request_start(amount, unit.c_str(), nullptr))
+            console_printf("requesting %s via NFC...\r\n", amt);
+        else
+            console_print("error: NFC already running\r\n");
         return;
     }
     if (strcmp(arg, "stop") == 0) {
-        nfc_request_stop();
+        if (!nfc_request_stop()) {
+            console_print("error: NFC still busy\r\n");
+            return;
+        }
         console_print("nfc stopped\r\n");
         ui_refresh();
         return;
