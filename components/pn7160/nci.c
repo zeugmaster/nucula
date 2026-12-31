@@ -242,6 +242,36 @@ esp_err_t nci_core_init(nci_context_t *ctx)
     return ESP_OK;
 }
 
+// The factory PMU_CFG expects 5 V on VDD(UP), and the transmitter does not
+// start on battery. The board feeds VDD(UP) and VBAT from VSYS (3.x-4.x V):
+// CFG1, 3.3 V transmitter, supply check off (UM11495 11.1, AN12988 7.5).
+static esp_err_t nci_configure_power(nci_context_t *ctx)
+{
+    static const uint8_t set[] = {0x20, 0x02, 0x0F, 0x01, 0xA0, 0x0E, 0x0B,
+                                  0x11, 0x01, 0x01, 0x01, 0x00, 0x00,
+                                  0x00, 0x10, 0x00, 0x10, 0x0C};
+    static const uint8_t get[] = {0x20, 0x03, 0x03, 0x01, 0xA0, 0x0E};
+
+    // The chip keeps this in EEPROM with limited write cycles: write only changes.
+    esp_err_t ret = nci_transceive(ctx, get, sizeof(get), 500);
+    if (ret != ESP_OK) return ret;
+    if (ctx->rx_len == 19 && ctx->rx_buf[3] == 0x00 &&
+        memcmp(&ctx->rx_buf[8], &set[7], 11) == 0)
+        return ESP_OK;
+
+    ESP_LOGW(TAG, "updating the transmitter power settings");
+    ret = nci_transceive(ctx, set, sizeof(set), 500);
+    if (ret != ESP_OK) return ret;
+    if (ctx->rx_len < 4 || ctx->rx_buf[1] != NCI_OID_CORE_SET_CONFIG ||
+        ctx->rx_buf[3] != 0x00) {
+        ESP_LOGE(TAG, "SET PMU_CFG failed");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    // Takes effect after a reset.
+    if ((ret = nci_core_reset(ctx)) != ESP_OK) return ret;
+    return nci_core_init(ctx);
+}
+
 esp_err_t nci_configure_settings(nci_context_t *ctx)
 {
     ESP_LOGI(TAG, "configure settings");
@@ -351,6 +381,7 @@ esp_err_t nci_setup_cardemu(nci_context_t *ctx, i2c_master_bus_handle_t bus)
     if ((ret = nci_init(ctx, bus))             != ESP_OK) return ret;
     if ((ret = nci_core_reset(ctx))            != ESP_OK) return ret;
     if ((ret = nci_core_init(ctx))             != ESP_OK) return ret;
+    if ((ret = nci_configure_power(ctx))       != ESP_OK) return ret;
     if ((ret = nci_configure_settings(ctx))    != ESP_OK) return ret;
     if ((ret = nci_configure_cardemu_mode(ctx)) != ESP_OK) return ret;
     if ((ret = nci_start_discovery_cardemu(ctx)) != ESP_OK) return ret;

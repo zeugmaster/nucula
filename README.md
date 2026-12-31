@@ -42,6 +42,15 @@ SSD1309 display enabled and DIO flash mode. The shared I²C bus uses GPIO4/5;
 NFC IRQ/VEN use GPIO6/7; display power/reset use GPIO3/10. The keyboard may be
 absent. Preserve the existing partition table and wallet NVS when updating.
 
+The NFC task reserves its 24 KiB stack at startup. For an existing `sdkconfig`,
+match the Wi-Fi settings in `sdkconfig.defaults` before rebuilding. Set
+`CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6` and disable `CONFIG_ESP_WIFI_IRAM_OPT`
+and `CONFIG_ESP_WIFI_RX_IRAM_OPT`. This trades peak Wi-Fi throughput for RAM.
+
+With the USB console disconnected and no reader nearby, run
+`python scripts/test-nfc.py PORT` in the ESP-IDF environment on an idle Rev B.
+It starts and cancels 1 sat requests and checks that a second request is rejected.
+
 Keyset v3 supports BLS verification and NutRoot signatures for mint, receive,
 swap and melt, alongside legacy keysets. Interrupted transactions retain a
 recovery journal; `recover` retries recovery and `stickup <mint_idx>` exports
@@ -74,6 +83,28 @@ Pushing a version tag builds and packages a draft GitHub Release. See
 The website only performs application updates on a matching storage layout; a
 first installation requires blank partition-table and NVS regions. Never publish
 an older local firmware binary containing compiled Wi-Fi credentials.
+
+## Terminal mode (Bluetooth)
+
+In terminal mode the board is the NFC reader of a macadamia Point of Sale on an
+iPad. The iPad sends the payment request, the customer taps the board, and
+macadamia redeems the token. Wi-Fi and the wallet do not run in this mode, because
+RAM cannot hold them next to Bluetooth; stored funds stay untouched.
+
+The mode and the pairing are controlled from the console and survive power loss:
+
+- `ble pair`: allow pairing for 2 minutes, switching to terminal mode if needed.
+  In macadamia open Point of Sale, tap the terminal button, then Pair Terminal, and
+  enter the code shown on the display and console. Keep the console open meanwhile:
+  reopening the USB port can restart the board and close the window.
+- `ble on` / `ble off`: switch between terminal and wallet mode; restarts.
+- `ble status`, `ble forget` (delete the pairing, for example to use another iPad).
+- `ble outbox`: print payments the iPad has not collected, to recover them by hand.
+
+A tapped token is saved to flash before the payer's phone sees success, and is
+deleted only after the iPad confirms that it is stored. The messages are listed in
+`main/ble.hpp`. `CONFIG_NUCULA_TEST_TAP` simulates taps for hardware tests; never
+release a build with it.
 
 ## Automated releases
 

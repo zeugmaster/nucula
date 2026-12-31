@@ -13,6 +13,7 @@
 #include "nutroot_current_test.h"
 #include "selftest.hpp"
 #include "nfc.hpp"
+#include "ble.hpp"
 #include "keypad.h"
 #include "display.h"
 #include "ui.h"
@@ -38,6 +39,10 @@ static void cmd_nfc(const char *arg)
         console_printf("nfc: %s\r\n", nfc_status_str());
         return;
     }
+    if (ble_terminal_mode()) {
+        console_print("error: the till controls NFC in terminal mode\r\n");
+        return;
+    }
     if (strncmp(arg, "request ", 8) == 0) {
         int amount = atoi(arg + 8);
         if (amount <= 0) {
@@ -55,13 +60,17 @@ static void cmd_nfc(const char *arg)
             ? cashu::Wallet::default_unit() : opts.unit;
         char amt[48];
         cashu::format_amount(amt, sizeof(amt), amount, unit.c_str());
-        console_printf("requesting %s via NFC...\r\n", amt);
-        if (!nfc_request_start(amount, unit.c_str(), nullptr))
-            console_print("error: failed to start\r\n");
+        if (nfc_request_start(amount, unit.c_str(), nullptr))
+            console_printf("requesting %s via NFC...\r\n", amt);
+        else
+            console_print("error: NFC already running\r\n");
         return;
     }
     if (strcmp(arg, "stop") == 0) {
-        nfc_request_stop();
+        if (!nfc_request_stop()) {
+            console_print("error: NFC still busy\r\n");
+            return;
+        }
         console_print("nfc stopped\r\n");
         ui_refresh();
         return;
@@ -220,14 +229,16 @@ static void cmd_keypad(const char *arg)
     console_print("scan done\r\n");
 }
 
-void commands_system_register(void)
+void commands_system_register(bool terminal)
 {
     console_register_cmd("nfc",     cmd_nfc,      "nfc [request <amount>|stop]");
-    console_register_cmd("keypad",  cmd_keypad,   "keypad scan — probe PCF8574 wiring");
     console_register_cmd("reboot",  cmd_reboot,   "restart the device");
     console_register_cmd("heap",    cmd_heap,     "show heap usage");
     console_register_cmd("tasks",   cmd_tasks,    "show task stack high-water marks");
     console_register_cmd("log",     cmd_log,      "log <e|w|i|d> [tag] — set log level");
+    ble_register_command();
+    if (terminal) return;
+    console_register_cmd("keypad",  cmd_keypad,   "keypad scan — probe PCF8574 wiring");
     console_register_cmd("bench",   cmd_bench,    "benchmark crypto primitives");
     console_register_cmd("selftest", cmd_selftest, "run crypto/keyset self-tests");
 }

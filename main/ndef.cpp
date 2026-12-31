@@ -87,7 +87,8 @@ static bool has_nonzero_data(const uint8_t *buf, int nlen)
     return false;
 }
 
-static void process_complete_message()
+// False when the message could not be accepted; the reader must not see success then.
+static bool process_complete_message()
 {
     int copy_len;
     if (s_expected_nlen > 0 && (s_expected_nlen + 2) <= (int)NDEF_MAX_DATA_SIZE)
@@ -97,8 +98,7 @@ static void process_complete_message()
 
     ESP_LOGI(TAG, "complete NDEF message received (%d bytes)", copy_len);
 
-    if (s_recv_callback)
-        s_recv_callback(s_recv_buf, (size_t)copy_len);
+    return !s_recv_callback || s_recv_callback(s_recv_buf, (size_t)copy_len);
 }
 
 // -------------------------------------------------------------------------
@@ -313,23 +313,24 @@ bool ndef_handle_apdu(const uint8_t *apdu, size_t apdu_len,
 
                 // Check if this single write contains the full message
                 if (offset + lc >= new_nlen + 2) {
-                    append_sw(response, response_len, SW_OK);
-                    process_complete_message();
+                    append_sw(response, response_len,
+                              process_complete_message() ? SW_OK : SW_NOT_FOUND);
                     return true;
                 }
 
                 // Check if body was already written (NLEN=0 then body then final NLEN pattern)
-                if (has_nonzero_data(s_recv_buf, new_nlen)) {
-                    append_sw(response, response_len, SW_OK);
-                    process_complete_message();
+                // A header write that carries body bytes is only the first chunk.
+                if (lc == 2 && has_nonzero_data(s_recv_buf, new_nlen)) {
+                    append_sw(response, response_len,
+                              process_complete_message() ? SW_OK : SW_NOT_FOUND);
                     return true;
                 }
             }
         } else if (s_expected_nlen > 0) {
             // Body chunk: check if we've reached the expected length
             if (offset + lc >= s_expected_nlen + 2) {
-                append_sw(response, response_len, SW_OK);
-                process_complete_message();
+                append_sw(response, response_len,
+                          process_complete_message() ? SW_OK : SW_NOT_FOUND);
                 return true;
             }
         }

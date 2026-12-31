@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "ble.hpp"
 #include "display.h"
 #include "keypad.h"
 #include "nfc.hpp"
@@ -53,7 +54,7 @@ void ui_show_nfc_status(const char *line1, const char *line2)
 {
     UiLock lock;
     display_clear();
-    draw_title_bar("nfc");
+    draw_title_bar(ble_terminal_mode() ? "terminal" : "nfc");
 
     // line1 — large, centered (scale 2)
     if (line1 && line1[0]) {
@@ -74,6 +75,10 @@ void ui_show_nfc_status(const char *line1, const char *line2)
 
 void ui_refresh()
 {
+    if (ble_terminal_mode()) {
+        ble_show_home();
+        return;
+    }
     // Layout (64px total, 128px wide):
     //   y= 0.. 8  title bar (scale 1)
     //   y=10..25  default-unit balance (scale 2, centered)
@@ -291,7 +296,7 @@ void keypad_ui_task(void *arg)
 
         case UiState::NFC_ACTIVE: {
             if (key == '*') {
-                nfc_request_stop();
+                if (!nfc_request_stop()) break;
                 ui = UiState::IDLE;
                 ui_refresh();
                 break;
@@ -321,7 +326,7 @@ void keypad_ui_task(void *arg)
             // Terminal states: pause so the user sees the result, then return home
             if (cur == NfcState::success || cur == NfcState::error) {
                 vTaskDelay(pdMS_TO_TICKS(2000));
-                nfc_request_stop();
+                if (!nfc_request_stop()) break;
                 ui = UiState::IDLE;
                 last_nfc = NfcState::off;
                 ui_refresh();
