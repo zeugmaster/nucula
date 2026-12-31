@@ -44,6 +44,7 @@ jobs:
         run: |
           python scripts/test-console.py . "$IDF_PATH"
           python scripts/test-display.py .
+          python scripts/test-ndef.py
           python scripts/test-package-release.py
       - name: Build and package
         env:

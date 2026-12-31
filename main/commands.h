@@ -32,4 +32,5 @@ void print_flow_error(const cashu::Wallet *w, const char *what);
 
 void commands_wallet_register(void);
 void commands_seed_register(void);
-void commands_system_register(void);
+// In terminal mode only the commands that need neither wallet nor Wi-Fi.
+void commands_system_register(bool terminal);

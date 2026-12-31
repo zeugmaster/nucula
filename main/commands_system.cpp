@@ -13,6 +13,7 @@
 #include "nutroot_current_test.h"
 #include "selftest.hpp"
 #include "nfc.hpp"
+#include "ble.hpp"
 #include "keypad.h"
 #include "display.h"
 #include "ui.h"
@@ -36,6 +37,10 @@ static void cmd_nfc(const char *arg)
 {
     if (!arg || strlen(arg) == 0) {
         console_printf("nfc: %s\r\n", nfc_status_str());
+        return;
+    }
+    if (ble_terminal_mode()) {
+        console_print("error: the till controls NFC in terminal mode\r\n");
         return;
     }
     if (strncmp(arg, "request ", 8) == 0) {
@@ -224,14 +229,16 @@ static void cmd_keypad(const char *arg)
     console_print("scan done\r\n");
 }
 
-void commands_system_register(void)
+void commands_system_register(bool terminal)
 {
     console_register_cmd("nfc",     cmd_nfc,      "nfc [request <amount>|stop]");
-    console_register_cmd("keypad",  cmd_keypad,   "keypad scan — probe PCF8574 wiring");
     console_register_cmd("reboot",  cmd_reboot,   "restart the device");
     console_register_cmd("heap",    cmd_heap,     "show heap usage");
     console_register_cmd("tasks",   cmd_tasks,    "show task stack high-water marks");
     console_register_cmd("log",     cmd_log,      "log <e|w|i|d> [tag] — set log level");
+    ble_register_command();
+    if (terminal) return;
+    console_register_cmd("keypad",  cmd_keypad,   "keypad scan — probe PCF8574 wiring");
     console_register_cmd("bench",   cmd_bench,    "benchmark crypto primitives");
     console_register_cmd("selftest", cmd_selftest, "run crypto/keyset self-tests");
 }

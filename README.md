@@ -84,6 +84,28 @@ The website only performs application updates on a matching storage layout; a
 first installation requires blank partition-table and NVS regions. Never publish
 an older local firmware binary containing compiled Wi-Fi credentials.
 
+## Terminal mode (Bluetooth)
+
+In terminal mode the board is the NFC reader of a macadamia Point of Sale on an
+iPad. The iPad sends the payment request, the customer taps the board, and
+macadamia redeems the token. Wi-Fi and the wallet do not run in this mode, because
+RAM cannot hold them next to Bluetooth; stored funds stay untouched.
+
+The mode and the pairing are controlled from the console and survive power loss:
+
+- `ble pair`: allow pairing for 2 minutes, switching to terminal mode if needed.
+  In macadamia open Point of Sale, tap the terminal button, then Pair Terminal, and
+  enter the code shown on the display and console. Keep the console open meanwhile:
+  reopening the USB port can restart the board and close the window.
+- `ble on` / `ble off`: switch between terminal and wallet mode; restarts.
+- `ble status`, `ble forget` (delete the pairing, for example to use another iPad).
+- `ble outbox`: print payments the iPad has not collected, to recover them by hand.
+
+A tapped token is saved to flash before the payer's phone sees success, and is
+deleted only after the iPad confirms that it is stored. The messages are listed in
+`main/ble.hpp`. `CONFIG_NUCULA_TEST_TAP` simulates taps for hardware tests; never
+release a build with it.
+
 ## Automated releases
 
 See [the firmware release guide](docs/releases.md) for tag-driven builds, draft

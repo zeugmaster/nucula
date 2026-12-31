@@ -18,6 +18,8 @@
 #include "display.h"
 #include "i2c_bus.h"
 #include "nfc.hpp"
+#include "ble.hpp"
+#include "esp_bt.h"
 #include "keypad.h"
 #include "wallet_store.hpp"
 #include "ui.h"
@@ -123,6 +125,24 @@ extern "C" void app_main(void)
         return;
     }
 
+    if (ble_terminal_mode()) {
+        // No Wi-Fi or wallet store here: see ble.hpp. The console comes first,
+        // so `ble off` always works.
+        console_init(NULL);
+        commands_system_register(true);
+        web_setup_register(true);
+        console_start();
+        if (!nfc_init(i2c_bus_get()))
+            ESP_LOGW(TAG, "PN7160 init failed, NFC disabled");
+        if (ble_start())
+            ble_show_home();
+        else
+            console_notify("Bluetooth did not start; run 'ble off' for wallet mode.\r\n");
+        return;
+    }
+    // Bluetooth stays off in wallet mode; give its memory back.
+    esp_bt_mem_release(ESP_BT_MODE_BLE);
+
     http_init();
 
     if (wifi_init() != ESP_OK)
@@ -136,7 +156,7 @@ extern "C" void app_main(void)
     console_init(NULL);
     commands_wallet_register();
     commands_seed_register();
-    commands_system_register();
+    commands_system_register(false);
     web_setup_register(true);
 
     secp256k1_context *ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);

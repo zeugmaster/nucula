@@ -9,4 +9,11 @@ menu "Nucula"
             of boot time; the same tests are always available at runtime
             via the 'selftest' console command.
 
+    config NUCULA_TEST_TAP
+        bool "Hardware tests: 'ble tap <token>' and a fixed pairing code"
+        default n
+        help
+            Tests the terminal link without an NFC phone or a person reading
+            the code. Never enable in a release: the pairing code is 123456.
+
 endmenu

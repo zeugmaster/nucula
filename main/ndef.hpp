@@ -13,7 +13,8 @@ static const size_t NDEF_MAX_DATA_SIZE = 4096;
 
 // Callback invoked when a complete NDEF message has been written by the reader.
 // `data` points to the raw NDEF file bytes (NLEN + records), `len` is total length.
-using ndef_message_cb_t = std::function<void(const uint8_t *data, size_t len)>;
+// Return false to answer the final write with an error, so the payer keeps the token.
+using ndef_message_cb_t = std::function<bool(const uint8_t *data, size_t len)>;
 
 // Initialize the NDEF handler state. Must be called once at startup.
 void ndef_init();

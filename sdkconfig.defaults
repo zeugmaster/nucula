@@ -63,3 +63,21 @@ CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 
 # Native USB leaves GPIO20 free for the Rev B keypad interrupt.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Terminal mode (ble.cpp): one bonded iPad, peripheral only, LE Secure
+# Connections only.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+
+# Bluetooth links ~20 KB of controller code into RAM even in wallet mode.
+# Moving non-critical RTOS, heap and flash-driver code to flash wins it back.
+CONFIG_SPI_FLASH_ROM_IMPL=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y

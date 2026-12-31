@@ -11,6 +11,7 @@
 #include "unit.hpp"
 #include "ui.h"
 #include "wifi.h"
+#include "ble.hpp"
 #include "http.h"
 
 #include <cstring>
@@ -144,41 +145,73 @@ static struct {
     std::string token;
 } s_rx;
 
-static void on_ndef_written(const uint8_t *data, size_t len)
+struct NfcRequestParams {
+    int amount = 0;
+    std::string unit;
+    std::string mint_url;
+    // Terminal mode only: the till's sale, the price to show, and its request.
+    std::string sale;
+    std::string label;
+    std::string request;
+};
+
+static NfcRequestParams s_request;
+
+// Runs before the reader sees the final write succeed, so a terminal token
+// is on flash before the payer considers it spent.
+static bool accept_token(std::string token)
+{
+    if (!s_request.sale.empty()) {
+        cashu::Token parsed;
+        if (!cashu::deserialize_token(token.c_str(), parsed)) {
+            ESP_LOGW(TAG, "refusing an unreadable token");
+            return false;
+        }
+        if (!ble_outbox_store(s_request.sale, token))
+            return false;
+    }
+    s_rx.token = std::move(token);
+    s_rx.received = true;
+    return true;
+}
+
+static bool on_ndef_written(const uint8_t *data, size_t len)
 {
     ESP_LOGI(TAG, "NDEF written (%d bytes)", (int)len);
 
     std::string text;
     if (!ndef_parse_message(data, len, text)) {
         ESP_LOGW(TAG, "NDEF parse failed");
-        return;
+        return false;
     }
 
     std::string token = ndef_extract_cashu_token(text);
     if (token.empty()) {
         ESP_LOGW(TAG, "no cashu token in: %.60s", text.c_str());
-        return;
+        return false;
     }
 
     ESP_LOGI(TAG, "cashu token (%d chars)", (int)token.size());
-    s_rx.token = std::move(token);
-    s_rx.received = true;
+    return accept_token(std::move(token));
 }
+
+#if CONFIG_NUCULA_TEST_TAP
+static std::string s_test_token;
+static std::atomic<bool> s_test_tap{false};
+void nfc_test_tap(const std::string &token)
+{
+    s_test_token = token;
+    s_test_tap.store(true);
+}
+#endif
 
 // -------------------------------------------------------------------------
 // NFC task
 // -------------------------------------------------------------------------
 
-struct NfcRequestParams {
-    int amount;
-    std::string unit;
-    std::string mint_url;
-};
-
-static NfcRequestParams s_request;
-
 static void run_request(const NfcRequestParams &params)
 {
+    const bool terminal = !params.sale.empty();
     // Build payment request and load into NDEF layer. NUT-18: `u` MUST be
     // set when an amount is set.
     cashu::PaymentRequest req;
@@ -191,7 +224,7 @@ static void run_request(const NfcRequestParams &params)
     // Offline-receive: ask the sender to lock the proofs to our P2PK pubkey
     // so we can swap them once WiFi returns. Online we skip the lock for
     // privacy (single static key would link receives).
-    if (!wifi_is_connected() && cashu::Wallet::ensure_p2pk_keypair(wallet_store_ctx())) {
+    if (!terminal && !wifi_is_connected() && cashu::Wallet::ensure_p2pk_keypair(wallet_store_ctx())) {
         cashu::NUT10Option opt;
         opt.kind = "P2PK";
         opt.data = cashu::Wallet::p2pk_pubkey_hex();
@@ -200,13 +233,15 @@ static void run_request(const NfcRequestParams &params)
                  cashu::Wallet::p2pk_pubkey_hex());
     }
 
-    std::string creq = cashu::serialize_payment_request(req);
+    std::string creq = terminal ? params.request
+                                : cashu::serialize_payment_request(req);
     ESP_LOGI(TAG, "creq: %s", creq.c_str());
 
     if (creq.empty() || !ndef_set_message(creq.c_str())) {
         ESP_LOGE(TAG, "payment request encode/NDEF failed");
         s_state.store(NfcState::error);
         ui_show_nfc_status("nfc error", "request too large");
+        if (terminal) ble_notify_nfc("error");
         return;
     }
 
@@ -234,17 +269,32 @@ static void run_request(const NfcRequestParams &params)
 
     int64_t start = esp_timer_get_time();
     char amt_str[24];
-    cashu::format_amount(amt_str, sizeof(amt_str), params.amount,
-                         params.unit.c_str());
+    if (terminal)
+        snprintf(amt_str, sizeof(amt_str), "%s", params.label.c_str());
+    else
+        cashu::format_amount(amt_str, sizeof(amt_str), params.amount,
+                             params.unit.c_str());
 
     ui_show_nfc_status("tap to pay", amt_str);
+    if (terminal) ble_notify_nfc("waiting");
 
     while (!s_stop_flag.load()) {
-        // Timeout check
-        if ((esp_timer_get_time() - start) > (int64_t)PAYMENT_TIMEOUT_MS * 1000) {
+        // Timeout check; a terminal sale ends when the till says so.
+        if (!terminal && (esp_timer_get_time() - start) > (int64_t)PAYMENT_TIMEOUT_MS * 1000) {
             ESP_LOGW(TAG, "payment timeout");
             s_state.store(NfcState::error);
             ui_show_nfc_status("nfc timeout", "");
+            break;
+        }
+
+#if CONFIG_NUCULA_TEST_TAP
+        if (s_test_tap.exchange(false) && !accept_token(s_test_token))
+            console_notify("\r\ntest tap refused\r\n");
+#endif
+        if (terminal && s_rx.received) {
+            s_state.store(NfcState::success);
+            ui_show_nfc_status("received", "checking payment...");
+            ble_notify_nfc("received");
             break;
         }
 
@@ -266,6 +316,7 @@ static void run_request(const NfcRequestParams &params)
             ESP_LOGI(TAG, "reader detected");
             s_state.store(NfcState::active);
             ndef_reset_receive();
+            if (terminal) ble_notify_nfc("active");
             continue;
         }
 
@@ -279,6 +330,7 @@ static void run_request(const NfcRequestParams &params)
             if (!s_rx.received) {
                 s_state.store(NfcState::waiting);
                 ui_show_nfc_status("tap to pay", amt_str);
+                if (terminal) ble_notify_nfc("waiting");
             }
             continue;
         }
@@ -294,7 +346,7 @@ static void run_request(const NfcRequestParams &params)
                 ESP_LOGW(TAG, "APDU response write failed");
 
             // Check if a token arrived via the callback
-            if (s_rx.received) {
+            if (s_rx.received && !terminal) {
                 s_state.store(NfcState::redeeming);
                 ui_show_nfc_status("redeeming...", amt_str);
 
@@ -322,6 +374,11 @@ static void run_request(const NfcRequestParams &params)
                 }
                 break;
             }
+            continue;
+        }
+
+        if (mt == (NCI_MT_NTF | NCI_GID_RF) && oid == NCI_RF_TXLDO_ERROR_NTF) {
+            ESP_LOGW(TAG, "NFC transmitter did not start; check its supply");
             continue;
         }
 
@@ -402,6 +459,18 @@ bool nfc_request_start(int amount, const char *unit, const char *mint_url)
     s_request.amount = amount;
     s_request.unit = (unit && unit[0]) ? unit : cashu::Wallet::default_unit();
     if (mint_url) s_request.mint_url = mint_url;
+    xSemaphoreGive(s_request_ready);
+    return true;
+}
+
+bool nfc_terminal_start(const std::string &sale, const std::string &label,
+                        const std::string &request)
+{
+    if (s_state.load() == NfcState::off || xSemaphoreTake(s_idle, 0) != pdTRUE)
+        return false;
+    s_request.sale = sale;
+    s_request.label = label;
+    s_request.request = request;
     xSemaphoreGive(s_request_ready);
     return true;
 }
