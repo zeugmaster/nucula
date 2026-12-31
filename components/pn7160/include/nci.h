@@ -45,6 +45,7 @@
 #define NCI_RF_INTF_ACTIVATED_NTF  0x05
 #define NCI_RF_DEACTIVATE_NTF      0x06
 #define NCI_RF_DISCOVER_NTF        0x03
+#define NCI_RF_TXLDO_ERROR_NTF     0x23  // NXP: transmitter supply did not start
 
 // NCI Core NTF OIDs seen in the steady-state event loop
 #define NCI_OID_CORE_CONN_CREDITS    0x06
